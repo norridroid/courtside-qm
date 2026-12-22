@@ -245,6 +245,7 @@ function App() {
   const urlParams = new URLSearchParams(window.location.search);
   const isPublicView = urlParams.get("view") === "public";
   const publicSessionId = urlParams.get("session");
+  const publicPlayerId = urlParams.get("player");
 
   // Live clock tick for court & wait timers
   const [now, setNow] = useState(Date.now());
@@ -333,6 +334,7 @@ function App() {
       const publicPayload = {
         id: current.id,
         name: current.name,
+        allowSelfJoin: current.allowSelfJoin !== false,
         updatedAt: Date.now(),
         courts: current.courts || [],
         matchQueue: current.matchQueue || [],
@@ -402,11 +404,57 @@ function App() {
   const [showGroupSettleModal, setShowGroupSettleModal] = useState(false);
   const [playersSubTab, setPlayersSubTab] = useState("queue"); // "queue" | "leaderboard"
   const [showSettingsSheet, setShowSettingsSheet] = useState(false);
+  const [joinRequests, setJoinRequests] = useState([]);
 
   useEffect(() => {
     setSelectedFinanceIds([]);
     setShowGroupSettleModal(false);
+    setJoinRequests([]);
   }, [activeSessionId]);
+
+  // Listen live for self-join requests from the public QR board
+  useEffect(() => {
+    if (isPublicView || !activeSessionId || !window.db || !isOnline) return;
+    const ref = window.db
+      .collection("qm_public_boards")
+      .doc(activeSessionId)
+      .collection("join_requests");
+    const unsub = ref.onSnapshot(
+      (snap) => {
+        const pending = [];
+        snap.forEach((doc) => {
+          const data = doc.data() || {};
+          if (data.status === "pending" && data.nickname) {
+            pending.push({ id: doc.id, ...data });
+          }
+        });
+        pending.sort((a, b) => (a.requestedAt || 0) - (b.requestedAt || 0));
+        setJoinRequests(pending);
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [activeSessionId, isPublicView, isOnline]);
+
+  // Auto-approve pending self-join requests when enabled
+  useEffect(() => {
+    if (isPublicView || !session || !session.autoApproveJoin || joinRequests.length === 0) return;
+    joinRequests.forEach((req) => {
+      handleAddPlayersToSession(
+        [{ id: req.playerId || req.id, nickname: req.nickname, rating: req.rating || "Intermediate" }],
+        false
+      );
+      if (window.db && activeSessionId) {
+        window.db
+          .collection("qm_public_boards")
+          .doc(activeSessionId)
+          .collection("join_requests")
+          .doc(req.id)
+          .set({ status: "approved", handledAt: Date.now() }, { merge: true })
+          .catch(() => {});
+      }
+    });
+  }, [joinRequests, session?.autoApproveJoin, isPublicView, activeSessionId]);
 
   // Modals
   const [showAddPlayerModal, setShowAddPlayerModal] = useState(false);
@@ -502,7 +550,7 @@ function App() {
         if (!cleanNick || existingNicks.has(cleanNick.toLowerCase())) return;
         existingNicks.add(cleanNick.toLowerCase());
         newEntries.push({
-          id: `p_${timestamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          id: item.id || `p_${timestamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
           nickname: cleanNick,
           rating: item.rating || "Intermediate",
           status: "available",
@@ -983,6 +1031,34 @@ function App() {
     setShowGroupSettleModal(false);
   };
 
+  const handleApproveJoinRequest = (req) => {
+    handleAddPlayersToSession(
+      [{ id: req.playerId || req.id, nickname: req.nickname, rating: req.rating || "Intermediate" }],
+      false
+    );
+    if (window.db && activeSessionId) {
+      window.db
+        .collection("qm_public_boards")
+        .doc(activeSessionId)
+        .collection("join_requests")
+        .doc(req.id)
+        .set({ status: "approved", handledAt: Date.now() }, { merge: true })
+        .catch(() => {});
+    }
+  };
+
+  const handleDeclineJoinRequest = (req) => {
+    if (window.db && activeSessionId) {
+      window.db
+        .collection("qm_public_boards")
+        .doc(activeSessionId)
+        .collection("join_requests")
+        .doc(req.id)
+        .set({ status: "declined", handledAt: Date.now() }, { merge: true })
+        .catch(() => {});
+    }
+  };
+
   // Session Financial Aggregates & Active Fee Category Flags
   const sessionFinancialSummary = useMemo(() => {
     let courtTotal = 0;
@@ -1071,7 +1147,7 @@ function App() {
   // PUBLIC QR LIVE BOARD (?view=public&session=ID)
   // ==========================================================================
   if (isPublicView) {
-    return <PublicLiveBoard session={session} now={now} />;
+    return <PublicLiveBoard session={session} now={now} initialPlayerId={publicPlayerId} />;
   }
 
   if (!session) return null;
@@ -1142,6 +1218,37 @@ function App() {
       {/* ==================================================================== */}
       {activeTab === "courts" && (
         <main className="p-2.5 space-y-2.5">
+          {joinRequests.length > 0 && !session.autoApproveJoin && (
+            <div className="bg-amber-950/60 border border-amber-500/50 rounded-xl p-2.5 space-y-1.5">
+              <div className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                Join Requests ({joinRequests.length})
+              </div>
+              {joinRequests.map((req) => (
+                <div key={req.id} className="flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-lg px-2 py-1.5">
+                  <div className="min-w-0 truncate">
+                    <span className="font-bold text-white text-[11px]">{req.nickname}</span>
+                    <span className="ml-1.5 text-[9px] text-slate-400">{req.rating || "Intermediate"}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleApproveJoinRequest(req)}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-2 py-0.5 rounded text-[9px]"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeclineJoinRequest(req)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-2 py-0.5 rounded text-[9px]"
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="flex items-center justify-between bg-slate-900 border border-slate-800 px-2.5 py-1.5 rounded-xl text-[10px]">
             <div className="flex items-center gap-2 font-bold">
               <span className="text-emerald-400">AVAIL: {availCount}</span>
@@ -2387,6 +2494,55 @@ function App() {
               >
                 {voiceEnabled ? "ON" : "OFF"}
               </button>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[11px] font-bold text-white">📲 Allow Self-Join via QR</div>
+                  <div className="text-[10px] text-slate-400">Let walk-ins join queue from public board</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSession(curr => ({
+                      ...curr,
+                      allowSelfJoin: curr.allowSelfJoin === false ? true : false
+                    }))
+                  }
+                  className={`px-3 py-1 rounded-lg border text-[10px] font-black transition ${
+                    session.allowSelfJoin !== false
+                      ? "bg-amber-500 text-slate-950 border-amber-500"
+                      : "bg-slate-950 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  {session.allowSelfJoin !== false ? "ON" : "OFF"}
+                </button>
+              </div>
+              {session.allowSelfJoin !== false && (
+                <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/80">
+                  <div>
+                    <div className="text-[11px] font-semibold text-slate-200">Auto-Approve Walk-Ins</div>
+                    <div className="text-[10px] text-slate-400">Skip manual Approve / Decline step</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSession(curr => ({
+                        ...curr,
+                        autoApproveJoin: !curr.autoApproveJoin
+                      }))
+                    }
+                    className={`px-3 py-1 rounded-lg border text-[10px] font-black transition ${
+                      session.autoApproveJoin
+                        ? "bg-emerald-500 text-slate-950 border-emerald-500"
+                        : "bg-slate-950 border-slate-700 text-slate-400"
+                    }`}
+                  >
+                    {session.autoApproveJoin ? "AUTO" : "MANUAL"}
+                  </button>
+                </div>
+              )}
             </div>
 
             <SessionFeeEditor
@@ -3893,72 +4049,490 @@ function ClubRosterManager({ roster, setRoster, onQuickAddToSession, sessionPlay
 }
 
 // ============================================================================
-// SUB-COMPONENT: QR CODE MODAL (Compact)
+// HELPER: BRANDED MIDNIGHT COURT QR PASS PNG GENERATOR
+// ============================================================================
+function downloadBrandedQRPng({ url, title, subtitle, filename }) {
+  if (!window.QRCode) return;
+  const tempDiv = document.createElement("div");
+  tempDiv.style.position = "fixed";
+  tempDiv.style.left = "-9999px";
+  document.body.appendChild(tempDiv);
+  try {
+    new window.QRCode(tempDiv, {
+      text: url,
+      width: 260,
+      height: 260,
+      colorDark: "#061813",
+      colorLight: "#ffffff"
+    });
+    setTimeout(() => {
+      const qrCanvas = tempDiv.querySelector("canvas");
+      const qrImg = tempDiv.querySelector("img");
+      const drawPass = (source) => {
+        const c = document.createElement("canvas");
+        c.width = 420;
+        c.height = 520;
+        const ctx = c.getContext("2d");
+
+        // Deep pine background
+        ctx.fillStyle = "#061813";
+        ctx.fillRect(0, 0, c.width, c.height);
+
+        // Brushed-brass border frame
+        ctx.strokeStyle = "rgba(212,175,55,0.65)";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(16, 16, c.width - 32, c.height - 32);
+        ctx.strokeStyle = "rgba(212,175,55,0.2)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(22, 22, c.width - 44, c.height - 44);
+
+        // Header label
+        ctx.fillStyle = "#d4af37";
+        ctx.font = "800 13px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("COURTSIDE QM", c.width / 2, 58);
+
+        // White QR container
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(68, 82, 284, 284, 18);
+        else ctx.rect(68, 82, 284, 284);
+        ctx.fill();
+        ctx.drawImage(source, 80, 94, 260, 260);
+
+        // Title & Subtitle
+        ctx.fillStyle = "#f5f1e8";
+        ctx.font = "900 24px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillText((title || "Session").slice(0, 24), c.width / 2, 412);
+
+        ctx.fillStyle = "#8fb3a5";
+        ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillText((subtitle || "Scan for live court calls").slice(0, 42), c.width / 2, 442);
+
+        ctx.fillStyle = "#d4af37";
+        ctx.font = "700 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillText("Keep the live page open to hear calls", c.width / 2, 474);
+
+        const link = document.createElement("a");
+        link.download = filename || "courtside-qr.png";
+        link.href = c.toDataURL("image/png");
+        link.click();
+        document.body.removeChild(tempDiv);
+      };
+
+      if (qrCanvas) {
+        drawPass(qrCanvas);
+      } else if (qrImg && qrImg.complete) {
+        drawPass(qrImg);
+      } else if (qrImg) {
+        qrImg.onload = () => drawPass(qrImg);
+      } else {
+        document.body.removeChild(tempDiv);
+      }
+    }, 80);
+  } catch {
+    if (tempDiv.parentNode) document.body.removeChild(tempDiv);
+  }
+}
+
+function playCourtChime(spokenText) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const notes = [523.25, 659.25, 783.99];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + i * 0.14 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.14 + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.14);
+        osc.stop(ctx.currentTime + i * 0.14 + 0.36);
+      });
+    }
+  } catch {}
+  try {
+    if (navigator.vibrate) navigator.vibrate([180, 100, 220]);
+  } catch {}
+  try {
+    if (spokenText && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(spokenText);
+      u.rate = 0.96;
+      window.speechSynthesis.speak(u);
+    }
+  } catch {}
+}
+
+// ============================================================================
+// SUB-COMPONENT: QR CODE HUB MODAL (Session QR + Per-Player QR Passes)
 // ============================================================================
 function QRCodeModal({ session, isOnline, onClose }) {
+  const [hubTab, setHubTab] = useState("session"); // "session" | "players"
+  const [playerSearch, setPlayerSearch] = useState("");
+  const [focusedPlayer, setFocusedPlayer] = useState(null);
   const qrRef = useRef(null);
-  const publicUrl = `${window.location.origin}${window.location.pathname}?view=public&session=${session.id}`;
+  const playerQrRef = useRef(null);
+
+  const basePublicUrl = `${window.location.origin}${window.location.pathname}?view=public&session=${session.id}`;
+  const getPlayerUrl = (playerId) => `${basePublicUrl}&player=${encodeURIComponent(playerId)}`;
+  const players = session.players || [];
+  const filteredPlayers = playerSearch.trim()
+    ? players.filter(p => (p.nickname || "").toLowerCase().includes(playerSearch.trim().toLowerCase()))
+    : players;
 
   useEffect(() => {
+    if (hubTab !== "session" || focusedPlayer) return;
     if (qrRef.current && window.QRCode) {
       qrRef.current.innerHTML = "";
       new window.QRCode(qrRef.current, {
-        text: publicUrl,
+        text: basePublicUrl,
         width: 190,
         height: 190,
-        colorDark: "#020617",
+        colorDark: "#061813",
         colorLight: "#ffffff"
       });
     }
-  }, [publicUrl]);
+  }, [basePublicUrl, hubTab, focusedPlayer]);
+
+  useEffect(() => {
+    if (!focusedPlayer) return;
+    if (playerQrRef.current && window.QRCode) {
+      playerQrRef.current.innerHTML = "";
+      new window.QRCode(playerQrRef.current, {
+        text: getPlayerUrl(focusedPlayer.id),
+        width: 184,
+        height: 184,
+        colorDark: "#061813",
+        colorLight: "#ffffff"
+      });
+    }
+  }, [focusedPlayer, basePublicUrl]);
+
+  const safeSlug = (str) => String(str || "qr").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "qr";
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 text-center space-y-3">
-        <h3 className="font-black text-sm text-white">Live Court, Queue & Ranks QR</h3>
-        <p className="text-[11px] text-slate-400">
-          Players scan to view active courts, upcoming matches, and live session leaderboard—no account needed.
-        </p>
-
-        <div className="bg-white p-3 rounded-xl w-fit mx-auto">
-          <div ref={qrRef}></div>
-        </div>
-
-        {!isOnline && (
-          <div className="bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[10px] p-2 rounded-lg">
-            Add Firebase keys in <code>config.js</code> for cross-device live QR syncing.
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 space-y-3 max-h-[88vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <div className="text-left">
+            <h3 className="font-black text-sm text-white">Live Board & Player QRs</h3>
+            <p className="text-[10px] text-slate-400">{session.name} · View & download passes</p>
           </div>
-        )}
-
-        <div className="flex gap-1.5">
-          <a
-            href={publicUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="w-1/2 py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
-          >
-            Preview Board ↗
-          </a>
-          <button
-            onClick={onClose}
-            className="w-1/2 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]"
-          >
-            Close
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px]">
+            ✕
           </button>
         </div>
+
+        <div className="grid grid-cols-2 gap-1 bg-slate-950 p-0.5 rounded-xl border border-slate-800 text-[10px] font-black">
+          <button
+            type="button"
+            onClick={() => { setFocusedPlayer(null); setHubTab("session"); }}
+            className={`py-1.5 rounded-lg transition ${hubTab === "session" && !focusedPlayer ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+          >
+            Session QR
+          </button>
+          <button
+            type="button"
+            onClick={() => { setFocusedPlayer(null); setHubTab("players"); }}
+            className={`py-1.5 rounded-lg transition ${hubTab === "players" || focusedPlayer ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+          >
+            Player QRs ({players.length})
+          </button>
+        </div>
+
+        {focusedPlayer ? (
+          <div className="text-center space-y-2.5">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setFocusedPlayer(null)}
+                className="text-[10px] font-bold text-amber-400 hover:underline"
+              >
+                ← Back to Player List
+              </button>
+              <span className="text-[10px] text-slate-400">{focusedPlayer.rating || "Player"}</span>
+            </div>
+            <div className="bg-white p-3 rounded-xl w-fit mx-auto">
+              <div ref={playerQrRef}></div>
+            </div>
+            <div>
+              <div className="font-black text-sm text-white">{focusedPlayer.nickname}</div>
+              <div className="text-[10px] text-slate-400">Personal live queue & court call pass</div>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadBrandedQRPng({
+                    url: getPlayerUrl(focusedPlayer.id),
+                    title: focusedPlayer.nickname,
+                    subtitle: `${session.name} · Personal Call Pass`,
+                    filename: `${safeSlug(session.name)}-${safeSlug(focusedPlayer.nickname)}-qr.png`
+                  })
+                }
+                className="py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
+              >
+                ↓ Download PNG
+              </button>
+              <a
+                href={getPlayerUrl(focusedPlayer.id)}
+                target="_blank"
+                rel="noreferrer"
+                className="py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-bold text-[11px]"
+              >
+                Open View ↗
+              </a>
+            </div>
+          </div>
+        ) : hubTab === "session" ? (
+          <div className="text-center space-y-3">
+            <p className="text-[11px] text-slate-400">
+              Players scan to view live courts, join the queue, and check standings—no account needed.
+            </p>
+            <div className="bg-white p-3 rounded-xl w-fit mx-auto">
+              <div ref={qrRef}></div>
+            </div>
+            {!isOnline && (
+              <div className="bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[10px] p-2 rounded-lg">
+                Connect online with Firebase keys in <code>config.js</code> for cross-device live QR syncing.
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadBrandedQRPng({
+                    url: basePublicUrl,
+                    title: session.name,
+                    subtitle: "Scan to view live courts & join queue",
+                    filename: `${safeSlug(session.name)}-board-qr.png`
+                  })
+                }
+                className="py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
+              >
+                ↓ Download PNG
+              </button>
+              <a
+                href={basePublicUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-bold text-[11px]"
+              >
+                Preview Board ↗
+              </a>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <input
+              type="text"
+              value={playerSearch}
+              onChange={e => setPlayerSearch(e.target.value)}
+              placeholder="Search player name..."
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-amber-500"
+            />
+            {filteredPlayers.length === 0 ? (
+              <p className="text-[11px] text-slate-500 text-center py-4">No matching players.</p>
+            ) : (
+              <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                {filteredPlayers.map(p => (
+                  <div key={p.id} className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0 truncate">
+                      <div className="font-bold text-xs text-white truncate">{p.nickname}</div>
+                      <div className="text-[9px] text-slate-400">{p.rating || "Intermediate"}</div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setFocusedPlayer(p)}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-[10px]"
+                      >
+                        View
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadBrandedQRPng({
+                            url: getPlayerUrl(p.id),
+                            title: p.nickname,
+                            subtitle: `${session.name} · Personal Call Pass`,
+                            filename: `${safeSlug(session.name)}-${safeSlug(p.nickname)}-qr.png`
+                          })
+                        }
+                        className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[10px]"
+                      >
+                        ↓ PNG
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
 // ============================================================================
-// SUB-COMPONENT: READ-ONLY PUBLIC QR BOARD (?view=public&session=ID)
+// SUB-COMPONENT: READ-ONLY PUBLIC QR BOARD + PERSONAL CALL VIEW + SELF-JOIN
 // ============================================================================
-function PublicLiveBoard({ session, now }) {
+function PublicLiveBoard({ session, now, initialPlayerId }) {
   const [search, setSearch] = useState("");
   const [publicTab, setPublicTab] = useState("board"); // "board" | "leaderboard"
+  const [activePlayerId, setActivePlayerId] = useState(initialPlayerId || "");
+  const [showJoinModal, setShowJoinModal] = useState(false);
+  const [showMyQR, setShowMyQR] = useState(false);
+  const [showPlayerPicker, setShowPlayerPicker] = useState(false);
+  const [joinNick, setJoinNick] = useState("");
+  const [joinRating, setJoinRating] = useState("Intermediate");
+  const [joinError, setJoinError] = useState("");
+  const [joinSubmitting, setJoinSubmitting] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [dismissedKey, setDismissedKey] = useState("");
+  const lastAlertKeyRef = useRef("");
+  const myQrRef = useRef(null);
 
   const publicLeaderboard = useMemo(() => computeSessionLeaderboard(session), [session]);
+
+  const basePublicUrl = session
+    ? `${window.location.origin}${window.location.pathname}?view=public&session=${session.id}`
+    : "";
+  const personalUrl = activePlayerId ? `${basePublicUrl}&player=${encodeURIComponent(activePlayerId)}` : basePublicUrl;
+
+  const activePlayer = (session?.players || []).find(p => p.id === activePlayerId) || null;
+  const isPendingSelfJoin = !!activePlayerId && !activePlayer;
+
+  // Determine personal call state
+  let personalState = null;
+  if (session && activePlayer) {
+    const calledCourt = (session.courts || []).find(
+      c => c.currentMatch && [...(c.currentMatch.teamA || []), ...(c.currentMatch.teamB || [])].some(mp => mp.id === activePlayer.id)
+    );
+    if (calledCourt) {
+      const isCalled = calledCourt.status === "called";
+      personalState = {
+        kind: isCalled ? "called" : "playing",
+        courtName: calledCourt.name,
+        match: calledCourt.currentMatch,
+        alertKey: `${calledCourt.id}_${calledCourt.status}_${calledCourt.currentMatch.id || ""}`
+      };
+    } else {
+      const qIdx = (session.matchQueue || []).findIndex(
+        m => [...(m.teamA || []), ...(m.teamB || [])].some(mp => mp.id === activePlayer.id)
+      );
+      if (qIdx >= 0) {
+        personalState = {
+          kind: qIdx === 0 ? "next" : "queued",
+          queuePosition: qIdx + 1,
+          match: session.matchQueue[qIdx],
+          alertKey: `q_${qIdx}_${session.matchQueue[qIdx].id || ""}`
+        };
+      } else {
+        personalState = {
+          kind: activePlayer.status === "stopped" ? "stopped" : "available",
+          alertKey: ""
+        };
+      }
+    }
+  }
+
+  // Trigger chime + spoken alert + vibration when transitioning into "called" or "#1 next"
+  useEffect(() => {
+    if (!soundEnabled || !personalState || !activePlayer) return;
+    if (personalState.kind !== "called" && personalState.kind !== "next") return;
+    if (lastAlertKeyRef.current === personalState.alertKey) return;
+    lastAlertKeyRef.current = personalState.alertKey;
+    const spoken =
+      personalState.kind === "called"
+        ? `${activePlayer.nickname}, please go to ${personalState.courtName}.`
+        : `${activePlayer.nickname}, you are next in queue.`;
+    playCourtChime(spoken);
+  }, [soundEnabled, personalState?.alertKey, personalState?.kind, activePlayer?.nickname]);
+
+  // Keep screen awake on supported phones while sound alerts are enabled
+  useEffect(() => {
+    if (!soundEnabled || !navigator.wakeLock) return;
+    let lock = null;
+    navigator.wakeLock.request("screen").then(l => { lock = l; }).catch(() => {});
+    return () => {
+      if (lock && lock.release) lock.release().catch(() => {});
+    };
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    if (!showMyQR || !activePlayerId || !myQrRef.current || !window.QRCode) return;
+    myQrRef.current.innerHTML = "";
+    new window.QRCode(myQrRef.current, {
+      text: personalUrl,
+      width: 190,
+      height: 190,
+      colorDark: "#061813",
+      colorLight: "#ffffff"
+    });
+  }, [showMyQR, personalUrl, activePlayerId]);
+
+  const handleEnableAlerts = () => {
+    setSoundEnabled(true);
+    playCourtChime(activePlayer ? `Alerts enabled for ${activePlayer.nickname}` : "Sound alerts enabled");
+  };
+
+  const handleSelectIdentity = (playerId) => {
+    setActivePlayerId(playerId);
+    setShowPlayerPicker(false);
+    setDismissedKey("");
+    lastAlertKeyRef.current = "";
+    const nextUrl = playerId
+      ? `${window.location.pathname}?view=public&session=${session.id}&player=${encodeURIComponent(playerId)}`
+      : `${window.location.pathname}?view=public&session=${session.id}`;
+    try { window.history.replaceState({}, "", nextUrl); } catch {}
+  };
+
+  const handleSelfJoinSubmit = async (e) => {
+    e.preventDefault();
+    const clean = joinNick.trim();
+    if (!clean) {
+      setJoinError("Please enter your nickname.");
+      return;
+    }
+    const exists = (session.players || []).some(p => (p.nickname || "").trim().toLowerCase() === clean.toLowerCase());
+    if (exists) {
+      setJoinError("That nickname is already in this session. Try adding an initial.");
+      return;
+    }
+    setJoinError("");
+    setJoinSubmitting(true);
+    const newId = `p_join_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      if (!window.db) throw new Error("Offline");
+      await window.db
+        .collection("qm_public_boards")
+        .doc(session.id)
+        .collection("join_requests")
+        .doc(newId)
+        .set({
+          playerId: newId,
+          nickname: clean,
+          rating: joinRating,
+          status: "pending",
+          requestedAt: Date.now()
+        });
+      setShowJoinModal(false);
+      setJoinNick("");
+      handleSelectIdentity(newId);
+    } catch {
+      setJoinError("Could not send request right now. Please check your connection or ask the Queue Master.");
+    } finally {
+      setJoinSubmitting(false);
+    }
+  };
 
   if (!session) {
     return (
@@ -3984,21 +4558,26 @@ function PublicLiveBoard({ session, now }) {
   const availPlayers = (session.players || []).filter(
     p => p.status !== "stopped" && !playingIds.has(p.id) && !queuedIds.has(p.id)
   );
-
   const highlight = (nick) => search.trim() && nick.toLowerCase().includes(search.trim().toLowerCase());
+  const safeSlug = (str) => String(str || "qr").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "qr";
+
+  const showAlertBanner =
+    personalState &&
+    (personalState.kind === "called" || personalState.kind === "next") &&
+    dismissedKey !== personalState.alertKey;
 
   return (
-    <div className="max-w-lg mx-auto min-h-screen p-3 pb-10 space-y-3 bg-slate-950 text-xs">
-      <header className="border-b border-slate-800 pb-2.5 flex items-center justify-between gap-2">
-        <div>
+    <div className="max-w-lg mx-auto min-h-screen p-3 pb-10 space-y-3 bg-slate-950/70 text-xs">
+      <header className="border-b border-amber-500/20 pb-2.5 flex items-center justify-between gap-2">
+        <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="text-base">🏸</span>
-            <h1 className="font-black text-sm text-white">{session.name}</h1>
+            <h1 className="font-black text-sm text-white truncate">{session.name}</h1>
           </div>
-          <p className="text-[10px] text-emerald-400 font-semibold">Live Public Board</p>
+          <p className="text-[10px] text-emerald-400 font-semibold">● Live Public Board</p>
         </div>
 
-        <div className="inline-flex bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
+        <div className="inline-flex bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold shrink-0">
           <button
             onClick={() => setPublicTab("board")}
             className={`px-2.5 py-1 rounded-md transition ${publicTab === "board" ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400"}`}
@@ -4013,6 +4592,135 @@ function PublicLiveBoard({ session, now }) {
           </button>
         </div>
       </header>
+
+      {/* Personal Identity / Join Actions Bar */}
+      <div className="flex items-center gap-1.5 flex-wrap">
+        {activePlayer || isPendingSelfJoin ? (
+          <div className="flex-1 min-w-0 bg-slate-900 border border-amber-500/30 rounded-xl px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-[10px] text-slate-300 truncate">
+              Viewing as <strong className="text-white">{activePlayer ? activePlayer.nickname : "Pending Player"}</strong>
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowMyQR(true)}
+                className="text-[10px] font-black text-amber-400 hover:underline"
+              >
+                My QR
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowPlayerPicker(true)}
+                className="text-[10px] font-bold text-slate-400 hover:text-white"
+              >
+                Switch ▾
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setShowPlayerPicker(true)}
+            className="flex-1 py-2 px-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 font-bold text-[11px] hover:border-amber-500/40"
+          >
+            I am… Pick Your Name
+          </button>
+        )}
+
+        {session.allowSelfJoin !== false && (
+          <button
+            type="button"
+            onClick={() => setShowJoinModal(true)}
+            className="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] shrink-0"
+          >
+            + Join Session
+          </button>
+        )}
+      </div>
+
+      {/* Personal Live Status / Call Alert Card */}
+      {isPendingSelfJoin && (
+        <div className="bg-amber-950/50 border border-amber-500/50 rounded-2xl p-3.5 text-center space-y-2">
+          <div className="text-[10px] font-black uppercase tracking-wider text-amber-300">Request Sent</div>
+          <div className="text-sm font-black text-white">Waiting for Queue Master Approval</div>
+          <p className="text-[10px] text-slate-300">
+            Stay on this page—once approved, your personal queue position and call alerts activate automatically.
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowMyQR(true)}
+            className="px-3 py-1.5 rounded-full bg-slate-900 border border-amber-500/40 text-amber-300 text-[10px] font-bold"
+          >
+            Save My Personal QR
+          </button>
+        </div>
+      )}
+
+      {showAlertBanner && (
+        <div className="bg-gradient-to-br from-amber-500/25 via-slate-900 to-emerald-500/20 border-2 border-amber-500 rounded-2xl p-4 text-center space-y-2.5 shadow-lg">
+          <div className="text-[10px] font-black uppercase tracking-widest text-amber-300">
+            {personalState.kind === "called" ? `${activePlayer.nickname}, You're Called!` : `${activePlayer.nickname}, You're Up Next!`}
+          </div>
+          <div className="text-xl font-black text-white">
+            {personalState.kind === "called" ? `Go to ${personalState.courtName}` : "Match #1 in Queue"}
+          </div>
+          <div className="bg-slate-950/80 border border-amber-500/25 rounded-xl p-2 text-[11px] font-bold text-slate-100">
+            {(personalState.match.teamA || []).map(p => p.nickname).join(" & ")}
+            <span className="mx-1.5 text-amber-400">VS</span>
+            {(personalState.match.teamB || []).map(p => p.nickname).join(" & ")}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => playCourtChime(personalState.kind === "called" ? `Go to ${personalState.courtName}` : "You are next in queue")}
+              className="py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 font-bold text-[11px]"
+            >
+              🔔 Replay Chime
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedKey(personalState.alertKey)}
+              className="py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
+            >
+              ✓ Got It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activePlayer && personalState && !showAlertBanner && (
+        <div className="bg-slate-900 border border-amber-500/25 rounded-2xl p-3 text-center space-y-2">
+          <div className="inline-block text-[9px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-amber-300">
+            {personalState.kind === "playing"
+              ? `Playing · ${personalState.courtName}`
+              : personalState.kind === "queued"
+              ? `In Queue · Match #${personalState.queuePosition}`
+              : personalState.kind === "stopped"
+              ? "Resting / Done"
+              : "Available in Pool"}
+          </div>
+          <div className="text-sm font-black text-white">
+            {personalState.kind === "playing"
+              ? `On ${personalState.courtName} Now`
+              : personalState.kind === "queued"
+              ? `${personalState.queuePosition - 1} match(es) ahead of you`
+              : personalState.kind === "stopped"
+              ? "You're currently paused"
+              : "Waiting to be matched"}
+          </div>
+          <button
+            type="button"
+            onClick={handleEnableAlerts}
+            className={`px-3 py-1.5 rounded-full border text-[10px] font-black transition ${
+              soundEnabled
+                ? "bg-emerald-950 border-emerald-700 text-emerald-300"
+                : "bg-amber-500/15 border-amber-500/50 text-amber-300"
+            }`}
+          >
+            {soundEnabled ? "🔊 Sound Alerts Active (keep page open)" : "🔔 Tap to Enable Sound Alerts"}
+          </button>
+        </div>
+      )}
 
       <input
         type="text"
@@ -4034,37 +4742,37 @@ function PublicLiveBoard({ session, now }) {
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="font-black text-xs text-white">{court.name}</span>
                     {isCalled ? (
-                      <span className="text-[9px] font-black text-amber-300 bg-amber-950 px-2 py-0.2 rounded-full border border-amber-700 animate-pulse">
+                      <span className="text-[9px] font-black text-amber-300 bg-amber-950 px-2 py-0.5 rounded-full border border-amber-700 animate-pulse">
                         CALLED
                       </span>
                     ) : m ? (
-                      <span className="text-[9px] font-black text-emerald-400 bg-emerald-950 px-2 py-0.2 rounded-full border border-emerald-800">
+                      <span className="text-[9px] font-black text-emerald-400 bg-emerald-950 px-2 py-0.5 rounded-full border border-emerald-800">
                         {formatDuration(now - (m.startedAt || now))}
                       </span>
                     ) : (
-                      <span className="text-[9px] font-bold text-slate-500 bg-slate-800 px-2 py-0.2 rounded-full">OPEN</span>
+                      <span className="text-[9px] font-bold text-slate-500 bg-slate-800 px-2 py-0.5 rounded-full">OPEN</span>
                     )}
                   </div>
                   {m ? (
-                    <div className="bg-slate-950 px-2.5 py-1.5 rounded-lg border border-slate-800 flex items-center justify-between text-[11px]">
-                      <div className="font-bold text-sky-300">
+                    <div className="bg-slate-950 px-2.5 py-1.5 rounded-lg grid grid-cols-[1fr_auto_1fr] items-center gap-2 text-center text-[11px]">
+                      <div className="font-semibold text-white">
                         {m.teamA.map(p => (
-                          <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
-                            {p.nickname}{" "}
+                          <span key={p.id} className={`block ${highlight(p.nickname) ? "text-amber-400 font-black" : ""}`}>
+                            {p.nickname}
                           </span>
                         ))}
                       </div>
-                      <span className="text-slate-600 font-black text-[10px]">VS</span>
-                      <div className="font-bold text-rose-300 text-right">
+                      <span className="text-[9px] font-black text-amber-400">VS</span>
+                      <div className="font-semibold text-white">
                         {m.teamB.map(p => (
-                          <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
-                            {p.nickname}{" "}
+                          <span key={p.id} className={`block ${highlight(p.nickname) ? "text-amber-400 font-black" : ""}`}>
+                            {p.nickname}
                           </span>
                         ))}
                       </div>
                     </div>
                   ) : (
-                    <p className="text-[11px] text-slate-500">Court ready.</p>
+                    <p className="text-[10px] text-slate-500 italic">Court is available</p>
                   )}
                 </div>
               );
@@ -4073,21 +4781,23 @@ function PublicLiveBoard({ session, now }) {
 
           <section className="space-y-1.5">
             <h2 className="text-[10px] font-black uppercase tracking-wider text-amber-400">
-              Upcoming Queue ({(session.matchQueue || []).length})
+              Up Next Queue ({(session.matchQueue || []).length})
             </h2>
             {(session.matchQueue || []).length === 0 ? (
-              <p className="text-[11px] text-slate-500 bg-slate-900 border border-slate-800 rounded-xl p-3 text-center">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 text-center text-[10px] text-slate-500">
                 No matches queued yet.
-              </p>
+              </div>
             ) : (
-              session.matchQueue.map((m, idx) => (
+              (session.matchQueue || []).map((m, idx) => (
                 <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-2 flex items-center gap-2 text-[11px]">
-                  <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">#{idx + 1}</span>
-                  <div className="flex-1 flex items-center justify-between truncate">
-                    <span className="font-bold text-slate-200 truncate">{m.teamA.map(p => p.nickname).join(" & ")}</span>
-                    <span className="text-slate-600 font-bold mx-1">vs</span>
-                    <span className="font-bold text-slate-200 truncate">{m.teamB.map(p => p.nickname).join(" & ")}</span>
-                  </div>
+                  <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">
+                    #{idx + 1}
+                  </span>
+                  <span className="font-semibold text-slate-100 truncate">
+                    {m.teamA.map(p => p.nickname).join(" & ")}
+                    <span className="text-amber-400 mx-1.5">vs</span>
+                    {m.teamB.map(p => p.nickname).join(" & ")}
+                  </span>
                 </div>
               ))
             )}
@@ -4095,16 +4805,17 @@ function PublicLiveBoard({ session, now }) {
 
           <section className="space-y-1.5">
             <h2 className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
-              Available Pool ({availPlayers.length})
+              Available Players ({availPlayers.length})
             </h2>
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap gap-1.5">
               {availPlayers.map(p => (
                 <span
                   key={p.id}
-                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
-                    highlight(p.nickname)
-                      ? "bg-amber-500 text-slate-950 border-amber-400"
-                      : "bg-slate-900 border-slate-800 text-slate-300"
+                  onClick={() => handleSelectIdentity(p.id)}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                    highlight(p.nickname) || p.id === activePlayerId
+                      ? "bg-amber-500/20 border-amber-500 text-amber-300"
+                      : "bg-slate-900 border-slate-800 text-slate-200"
                   }`}
                 >
                   {p.nickname}
@@ -4139,7 +4850,7 @@ function PublicLiveBoard({ session, now }) {
                     : "text-rose-400 bg-rose-500/10 border-rose-500/30";
 
                 return (
-                  <tr key={p.id} className={highlight(p.nickname) ? "bg-amber-500/15" : ""}>
+                  <tr key={p.id} className={highlight(p.nickname) || p.id === activePlayerId ? "bg-amber-500/15" : ""}>
                     <td className="py-2 px-2.5 font-black text-amber-400">#{idx + 1}</td>
                     <td className="py-2 px-2 font-bold text-white">
                       {p.nickname} <span className="text-[9px] text-slate-500 font-normal">({p.games}G)</span>
@@ -4159,6 +4870,139 @@ function PublicLiveBoard({ session, now }) {
             </tbody>
           </table>
         </section>
+      )}
+
+      {/* Self-Join Modal */}
+      {showJoinModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+          <form onSubmit={handleSelfJoinSubmit} className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-black text-xs uppercase text-white">Join {session.name}</h3>
+              <button type="button" onClick={() => setShowJoinModal(false)} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Enter your name to join the queue and receive your own personal QR call pass.
+            </p>
+            <div className="space-y-2 text-[11px]">
+              <div>
+                <label className="block text-slate-400 font-bold mb-0.5">Nickname</label>
+                <input
+                  type="text"
+                  value={joinNick}
+                  onChange={e => setJoinNick(e.target.value)}
+                  placeholder="e.g. Marco"
+                  autoFocus
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 font-bold mb-0.5">Skill Level</label>
+                <select
+                  value={joinRating}
+                  onChange={e => setJoinRating(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white"
+                >
+                  {["Beginner", "Low Intermediate", "Intermediate", "Upper Intermediate", "Advanced"].map(r => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </div>
+              {joinError && <p className="text-[10px] text-rose-400 font-semibold">{joinError}</p>}
+            </div>
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => setShowJoinModal(false)} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={joinSubmitting}
+                className="w-2/3 py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px] disabled:opacity-50"
+              >
+                {joinSubmitting ? "Joining..." : "Join & Get My QR"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Pick Your Name Modal */}
+      {showPlayerPicker && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 space-y-2.5 max-h-[80vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-black text-xs uppercase text-white">Who Are You?</h3>
+              <button type="button" onClick={() => setShowPlayerPicker(false)} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
+            </div>
+            <div className="space-y-1">
+              {(session.players || []).map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleSelectIdentity(p.id)}
+                  className={`w-full text-left px-3 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between ${
+                    p.id === activePlayerId
+                      ? "bg-amber-500/20 border-amber-500 text-amber-300"
+                      : "bg-slate-950 border-slate-800 text-white hover:border-amber-500/40"
+                  }`}
+                >
+                  <span>{p.nickname}</span>
+                  <span className="text-[9px] text-slate-400">{p.rating || "Player"}</span>
+                </button>
+              ))}
+            </div>
+            {activePlayerId && (
+              <button
+                type="button"
+                onClick={() => handleSelectIdentity("")}
+                className="w-full py-1.5 text-[10px] text-slate-400 hover:text-white underline"
+              >
+                Clear selection (view general board)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Personal QR Pass Modal */}
+      {showMyQR && activePlayerId && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 text-center space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-black text-sm text-white">My Personal QR Pass</h3>
+              <button type="button" onClick={() => setShowMyQR(false)} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
+            </div>
+            <div className="bg-white p-3 rounded-xl w-fit mx-auto">
+              <div ref={myQrRef}></div>
+            </div>
+            <div>
+              <div className="font-black text-sm text-white">{activePlayer ? activePlayer.nickname : "Pending Player"}</div>
+              <div className="text-[10px] text-slate-400">Bookmark or save this QR to jump straight back to your call alerts</div>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadBrandedQRPng({
+                    url: personalUrl,
+                    title: activePlayer ? activePlayer.nickname : "Player Pass",
+                    subtitle: `${session.name} · Personal Call Pass`,
+                    filename: `${safeSlug(session.name)}-${safeSlug(activePlayer?.nickname || "player")}-qr.png`
+                  })
+                }
+                className="py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
+              >
+                ↓ Download PNG
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMyQR(false)}
+                className="py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
