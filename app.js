@@ -1081,20 +1081,48 @@ function App() {
 
   return (
     <div className="max-w-lg mx-auto min-h-screen flex flex-col pb-16 bg-slate-950 text-xs">
-      {/* CLEAN 3-ITEM MOBILE HEADER */}
-      <header className="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800/90 px-3 py-2 flex items-center justify-between gap-2">
+      {/* B + D COMBINED HERO CREST HEADER (QR top-left, Settings top-right) */}
+      <header className="sticky top-0 z-30 bg-slate-950/85 backdrop-blur-md border-b border-amber-500/20 px-4 pt-3 pb-2.5 text-center relative">
+        <button
+          type="button"
+          onClick={() => setShowQRModal(true)}
+          className="absolute left-3.5 top-3.5 bg-slate-900/90 hover:bg-slate-800 border border-amber-500/30 text-amber-200 px-2.5 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1 shadow-sm"
+          title="Open Public Live Board QR"
+        >
+          <span>📱</span> QR
+        </button>
+
         <button
           type="button"
           onClick={() => setShowSettingsSheet(true)}
-          className="min-w-0 text-left group"
+          title="Session, Fees, Roster & Voice Settings"
+          className="absolute right-3.5 top-3.5 bg-slate-900/90 hover:bg-slate-800 border border-amber-500/30 text-amber-200 px-2.5 py-1.5 rounded-lg text-[11px] font-bold shadow-sm"
+        >
+          ⚙️
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowSettingsSheet(true)}
+          className="inline-flex flex-col items-center max-w-[68%] group"
           title="Open Session & Settings"
         >
-          <div className="flex items-center gap-1.5">
-            <span className="text-sm">🏸</span>
-            <h1 className="font-black text-sm text-white truncate group-hover:text-amber-300 transition">{session.name}</h1>
-            <span className="text-slate-400 text-[10px] group-hover:text-amber-400">▾</span>
+          <svg className="w-11 h-11 mb-1 drop-shadow" viewBox="0 0 100 100" aria-hidden="true">
+            <circle cx="50" cy="50" r="45" fill="#061813" stroke="#d4af37" strokeWidth="2.4" />
+            <circle cx="50" cy="50" r="39" fill="none" stroke="#d4af37" strokeWidth="1" strokeOpacity="0.6" />
+            <g fill="none" stroke="#d4af37" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M38 66 C38 74 62 74 62 66 Z" />
+              <path d="M40 66 L30 34 L39 40 L44 26 L50 38 L56 26 L61 40 L70 34 L60 66" />
+              <path d="M36 53 Q50 49 64 53" />
+              <path d="M33 44 Q50 40 67 44" />
+              <line x1="50" y1="38" x2="50" y2="66" strokeWidth="1.4" />
+            </g>
+          </svg>
+          <div className="flex items-center justify-center gap-1 max-w-full">
+            <h1 className="font-black text-sm text-slate-50 truncate group-hover:text-amber-300 transition">{session.name}</h1>
+            <span className="text-slate-400 text-[10px] group-hover:text-amber-400 shrink-0">▾</span>
           </div>
-          <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+          <div className="flex items-center justify-center gap-1.5 text-[10px] text-slate-400 mt-0.5">
             <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? "text-emerald-400" : "text-amber-400"}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-amber-400"}`}></span>
               {isOnline ? "Live" : "Offline"}
@@ -1107,24 +1135,6 @@ function App() {
             <span>{(session.completedMatches || []).length}G</span>
           </div>
         </button>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowQRModal(true)}
-            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2.5 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1"
-          >
-            <span>📱</span> QR
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowSettingsSheet(true)}
-            title="Session, Fees, Roster & Voice Settings"
-            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-bold"
-          >
-            ⚙️
-          </button>
-        </div>
       </header>
 
       {/* ==================================================================== */}
@@ -1494,7 +1504,7 @@ function App() {
       {/* ==================================================================== */}
       {activeTab === "players" && (
         <main className="flex-1 flex flex-col">
-          <div className="sticky top-[49px] z-20 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-3 pt-2 pb-1.5">
+          <div className="sticky top-[104px] z-20 bg-slate-950/90 backdrop-blur-md border-b border-slate-800 px-3 pt-2 pb-1.5">
             <div className="grid grid-cols-2 gap-1 bg-slate-900 border border-slate-800 p-0.5 rounded-xl text-[11px] font-black">
               <button
                 type="button"
