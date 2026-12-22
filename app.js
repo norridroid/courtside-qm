@@ -396,8 +396,12 @@ function App() {
   const [expandedPlayerIds, setExpandedPlayerIds] = useState({});
   const [editingHistoryMatch, setEditingHistoryMatch] = useState(null);
   const [financeSearch, setFinanceSearch] = useState("");
+  const [financeFilter, setFinanceFilter] = useState("all"); // "all" | "unpaid" | "paid"
+  const [showFeeBreakdown, setShowFeeBreakdown] = useState(false);
   const [selectedFinanceIds, setSelectedFinanceIds] = useState([]);
   const [showGroupSettleModal, setShowGroupSettleModal] = useState(false);
+  const [playersSubTab, setPlayersSubTab] = useState("queue"); // "queue" | "leaderboard"
+  const [showSettingsSheet, setShowSettingsSheet] = useState(false);
 
   useEffect(() => {
     setSelectedFinanceIds([]);
@@ -1077,19 +1081,18 @@ function App() {
 
   return (
     <div className="max-w-lg mx-auto min-h-screen flex flex-col pb-16 bg-slate-950 text-xs">
-      {/* COMPACT TOP APP BAR WITH EDIT SESSION TRIGGER */}
+      {/* CLEAN 3-ITEM MOBILE HEADER */}
       <header className="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800/90 px-3 py-2 flex items-center justify-between gap-2">
-        <div className="min-w-0">
+        <button
+          type="button"
+          onClick={() => setShowSettingsSheet(true)}
+          className="min-w-0 text-left group"
+          title="Open Session & Settings"
+        >
           <div className="flex items-center gap-1.5">
             <span className="text-sm">🏸</span>
-            <h1 className="font-black text-sm text-white truncate">{session.name}</h1>
-            <button
-              onClick={() => setShowEditSessionModal(true)}
-              className="text-slate-400 hover:text-amber-400 text-[11px] px-1"
-              title="Edit session name & fees"
-            >
-              ✎
-            </button>
+            <h1 className="font-black text-sm text-white truncate group-hover:text-amber-300 transition">{session.name}</h1>
+            <span className="text-slate-400 text-[10px] group-hover:text-amber-400">▾</span>
           </div>
           <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
             <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? "text-emerald-400" : "text-amber-400"}`}>
@@ -1097,35 +1100,29 @@ function App() {
               {isOnline ? "Live" : "Offline"}
             </span>
             <span>•</span>
+            <span>{(session.courts || []).length}C</span>
+            <span>•</span>
             <span>{enrichedPlayers.length}P</span>
             <span>•</span>
             <span>{(session.completedMatches || []).length}G</span>
           </div>
-        </div>
+        </button>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
-            onClick={() => setVoiceEnabled(!voiceEnabled)}
-            title="Toggle Voice Court Announcer"
-            className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition ${
-              voiceEnabled
-                ? "bg-amber-500/15 border-amber-500/40 text-amber-400"
-                : "bg-slate-900 border-slate-800 text-slate-500"
-            }`}
-          >
-            {voiceEnabled ? "🔊" : "🔇"}
-          </button>
-          <button
+            type="button"
             onClick={() => setShowQRModal(true)}
-            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1"
+            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2.5 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1"
           >
             <span>📱</span> QR
           </button>
           <button
-            onClick={() => setShowNewSessionModal(true)}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white px-2 py-1 rounded-lg text-[10px] font-black"
+            type="button"
+            onClick={() => setShowSettingsSheet(true)}
+            title="Session, Fees, Roster & Voice Settings"
+            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-bold"
           >
-            + Session
+            ⚙️
           </button>
         </div>
       </header>
@@ -1386,38 +1383,143 @@ function App() {
             })}
           </div>
 
-          {(session.matchQueue || []).length > 0 && (
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                  Up Next ({session.matchQueue.length})
-                </h3>
-                <button
-                  onClick={() => setActiveTab("queue")}
-                  className="text-[10px] font-bold text-amber-400 hover:underline"
-                >
-                  Manage →
-                </button>
-              </div>
-              {session.matchQueue.slice(0, 3).map((m, i) => (
-                <div key={m.id} className="bg-slate-950 border border-slate-800 px-2.5 py-1 rounded-lg flex items-center gap-2 text-[11px]">
-                  <span className="text-amber-400 font-black text-[10px]">#{i + 1}</span>
-                  <span className="font-semibold text-slate-200 truncate">
-                    {m.teamA.map(p => p.nickname).join("/")} vs {m.teamB.map(p => p.nickname).join("/")}
-                  </span>
-                </div>
-              ))}
+          <div className="space-y-1.5 pt-1">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                Up Next Queue ({(session.matchQueue || []).length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayersSubTab("queue");
+                  setActiveTab("players");
+                }}
+                className="text-[10px] font-bold text-amber-400 hover:underline"
+              >
+                + Build Match →
+              </button>
             </div>
-          )}
+            {(session.matchQueue || []).length === 0 ? (
+              <div className="bg-slate-900/60 border border-dashed border-slate-800 rounded-xl p-3 text-center text-[11px] text-slate-500">
+                No matches queued yet. Tap <strong>⚡ Auto</strong> or <strong>+ Build Match</strong>.
+              </div>
+            ) : (
+              <div>
+            {(session.matchQueue || []).length > 0 && (
+              <section className="space-y-1.5">
+                <h2 className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+                  Queued Matches ({session.matchQueue.length})
+                </h2>
+                <div className="space-y-1.5">
+                  {session.matchQueue.map((m, idx) => {
+                    const openCourt = (session.courts || []).find(c => !c.currentMatch);
+                    return (
+                      <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl p-2 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">
+                            #{idx + 1}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              onClick={() => handleMoveQueue(idx, -1)}
+                              disabled={idx === 0}
+                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
+                            >
+                              ▲
+                            </button>
+                            <button
+                              onClick={() => handleMoveQueue(idx, 1)}
+                              disabled={idx === session.matchQueue.length - 1}
+                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
+                            >
+                              ▼
+                            </button>
+                            {openCourt && (
+                              <button
+                                onClick={() => handleCallMatchToCourt(openCourt.id, m.id)}
+                                className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded text-[9px]"
+                              >
+                                📢 {openCourt.name}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => handleDeleteQueuedMatch(m.id)}
+                              className="px-1.5 py-0.5 bg-rose-950/60 text-rose-400 rounded text-[9px] font-bold"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-sky-900/40 flex items-center justify-between gap-1">
+                            {m.teamA.map((p, sIdx) => (
+                              <button
+                                key={p.id}
+                                onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx })}
+                                className="font-bold text-sky-300 hover:text-amber-400 truncate flex items-center gap-0.5"
+                              >
+                                <span className="truncate">{p.nickname}</span>
+                                <span className="text-[9px] text-slate-500">⇄</span>
+                              </button>
+                            ))}
+                          </div>
+                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-rose-900/40 flex items-center justify-between gap-1">
+                            {m.teamB.map((p, sIdx) => (
+                              <button
+                                key={p.id}
+                                onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx + 2 })}
+                                className="font-bold text-rose-300 hover:text-amber-400 truncate flex items-center gap-0.5"
+                              >
+                                <span className="truncate">{p.nickname}</span>
+                                <span className="text-[9px] text-slate-500">⇄</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+              </div>
+            )}
+          </div>
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* TAB 2: POOL & QUEUE                                                  */}
+      {/* TAB 2: PLAYERS (QUEUE POOL + LEADERBOARD)                            */}
       {/* ==================================================================== */}
-      {activeTab === "queue" && (
+      {activeTab === "players" && (
         <main className="flex-1 flex flex-col">
-          <div className="sticky top-[49px] z-20 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-3 py-2 space-y-1.5">
+          <div className="sticky top-[49px] z-20 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-3 pt-2 pb-1.5">
+            <div className="grid grid-cols-2 gap-1 bg-slate-900 border border-slate-800 p-0.5 rounded-xl text-[11px] font-black">
+              <button
+                type="button"
+                onClick={() => setPlayersSubTab("queue")}
+                className={`py-1.5 rounded-lg transition ${
+                  playersSubTab === "queue" ? "bg-amber-500 text-slate-950" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Queue Pool ({availCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlayersSubTab("leaderboard")}
+                className={`py-1.5 rounded-lg transition ${
+                  playersSubTab === "leaderboard" ? "bg-amber-500 text-slate-950" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Leaderboard
+              </button>
+            </div>
+          </div>
+
+          {playersSubTab === "queue" && (
+            <div className="flex-1 flex flex-col">
+              <div className="bg-slate-950/95 border-b border-slate-800 px-3 py-2 space-y-1.5">
             <div className="flex items-center justify-between gap-1.5">
               <div className="inline-flex items-center gap-1.5 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg text-[10px] font-black">
                 <span className="text-emerald-400">AVAIL: {availCount}</span>
@@ -1504,85 +1606,6 @@ function App() {
           </div>
 
           <div className="p-2.5 space-y-3">
-            {(session.matchQueue || []).length > 0 && (
-              <section className="space-y-1.5">
-                <h2 className="text-[10px] font-black uppercase tracking-wider text-amber-400">
-                  Queued Matches ({session.matchQueue.length})
-                </h2>
-                <div className="space-y-1.5">
-                  {session.matchQueue.map((m, idx) => {
-                    const openCourt = (session.courts || []).find(c => !c.currentMatch);
-                    return (
-                      <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl p-2 space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">
-                            #{idx + 1}
-                          </span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              onClick={() => handleMoveQueue(idx, -1)}
-                              disabled={idx === 0}
-                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
-                            >
-                              ▲
-                            </button>
-                            <button
-                              onClick={() => handleMoveQueue(idx, 1)}
-                              disabled={idx === session.matchQueue.length - 1}
-                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
-                            >
-                              ▼
-                            </button>
-                            {openCourt && (
-                              <button
-                                onClick={() => handleCallMatchToCourt(openCourt.id, m.id)}
-                                className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded text-[9px]"
-                              >
-                                📢 {openCourt.name}
-                              </button>
-                            )}
-                            <button
-                              onClick={() => handleDeleteQueuedMatch(m.id)}
-                              className="px-1.5 py-0.5 bg-rose-950/60 text-rose-400 rounded text-[9px] font-bold"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-sky-900/40 flex items-center justify-between gap-1">
-                            {m.teamA.map((p, sIdx) => (
-                              <button
-                                key={p.id}
-                                onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx })}
-                                className="font-bold text-sky-300 hover:text-amber-400 truncate flex items-center gap-0.5"
-                              >
-                                <span className="truncate">{p.nickname}</span>
-                                <span className="text-[9px] text-slate-500">⇄</span>
-                              </button>
-                            ))}
-                          </div>
-                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-rose-900/40 flex items-center justify-between gap-1">
-                            {m.teamB.map((p, sIdx) => (
-                              <button
-                                key={p.id}
-                                onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx + 2 })}
-                                className="font-bold text-rose-300 hover:text-amber-400 truncate flex items-center gap-0.5"
-                              >
-                                <span className="truncate">{p.nickname}</span>
-                                <span className="text-[9px] text-slate-500">⇄</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-
             <section className="space-y-1.5">
               <div className="flex items-center justify-between text-[10px] text-slate-400">
                 <span className="font-black uppercase tracking-wider">Player Pool ({enrichedPlayers.length})</span>
@@ -1703,14 +1726,11 @@ function App() {
               )}
             </section>
           </div>
-        </main>
-      )}
+            </div>
+          )}
 
-      {/* ==================================================================== */}
-      {/* TAB 3: SESSION LEADERBOARD & STANDINGS                               */}
-      {/* ==================================================================== */}
-      {activeTab === "leaderboard" && (
-        <main className="p-2.5 space-y-2.5">
+          {playersSubTab === "leaderboard" && (
+            <div className="p-2.5 space-y-2.5">
           <div className="flex items-center justify-between bg-slate-900 border border-slate-800 px-3 py-2 rounded-xl">
             <div>
               <h2 className="text-xs font-black uppercase tracking-wider text-white">Session Leaderboard</h2>
@@ -1830,11 +1850,13 @@ function App() {
               </table>
             </div>
           )}
+            </div>
+          )}
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* TAB 4: FINANCE & SETTLEMENT (Court, Club, QM, Game, Shuttle)         */}
+      {/* TAB 3: PAY / FINANCE & SETTLEMENT (Court, Club, QM, Game, Shuttle)   */}
       {/* ==================================================================== */}
       {activeTab === "finance" && (
         <main className="p-2.5 space-y-2.5">
@@ -1860,19 +1882,26 @@ function App() {
             sessionFinancialSummary.hasQmFee ||
             sessionFinancialSummary.hasPerGameFee ||
             sessionFinancialSummary.hasShuttleFee) && (
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                  Revenue Division
-                </h2>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-2.5 py-2 flex items-center justify-between gap-2">
                 <button
+                  type="button"
+                  onClick={() => setShowFeeBreakdown(v => !v)}
+                  className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-slate-300 hover:text-white"
+                >
+                  <span>Revenue Division</span>
+                  <span className="text-slate-500">{showFeeBreakdown ? "▲" : "▼"}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowEditSessionModal(true)}
                   className="text-[10px] font-bold text-amber-400 hover:underline"
                 >
                   ✎ Edit Fees
                 </button>
               </div>
-              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+              {showFeeBreakdown && (
+              <div className="grid grid-cols-2 gap-1.5 text-[11px] px-2.5 pb-2.5 pt-0.5 border-t border-slate-800/80">
                 {sessionFinancialSummary.hasCourtFee && (
                   <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
                     <div>
@@ -1927,15 +1956,21 @@ function App() {
                   </div>
                 )}
               </div>
+              )}
             </div>
           )}
 
           {/* Player-by-Player Settlement Ledger */}
           {(() => {
             const financeQuery = financeSearch.trim().toLowerCase();
-            const filteredFinancePlayers = financeQuery
-              ? enrichedPlayers.filter(p => (p.nickname || "").toLowerCase().includes(financeQuery))
-              : enrichedPlayers;
+            const unpaidCount = enrichedPlayers.filter(p => p.fin.balance > 0).length;
+            const paidCount = enrichedPlayers.filter(p => p.isSettled && p.fin.balance === 0).length;
+            const filteredFinancePlayers = enrichedPlayers.filter(p => {
+              if (financeFilter === "unpaid" && p.fin.balance <= 0) return false;
+              if (financeFilter === "paid" && !(p.isSettled && p.fin.balance === 0)) return false;
+              if (financeQuery && !(p.nickname || "").toLowerCase().includes(financeQuery)) return false;
+              return true;
+            });
             const selectedUnpaidPlayers = enrichedPlayers.filter(
               p => selectedFinanceIds.includes(p.id) && p.fin.balance > 0
             );
@@ -1976,6 +2011,28 @@ function App() {
                   ✕
                 </button>
               )}
+            </div>
+
+            {/* Quick status filter chips */}
+            <div className="flex items-center gap-1.5 text-[10px] font-bold">
+              {[
+                { id: "all", label: `All (${enrichedPlayers.length})` },
+                { id: "unpaid", label: `Unpaid (${unpaidCount})` },
+                { id: "paid", label: `Paid (${paidCount})` }
+              ].map(f => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFinanceFilter(f.id)}
+                  className={`px-2.5 py-1 rounded-full border transition ${
+                    financeFilter === f.id
+                      ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
+                      : "bg-slate-900 border-slate-800 text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
 
             {/* Multi-Select Group Payment Bar */}
@@ -2241,78 +2298,125 @@ function App() {
       )}
 
       {/* ==================================================================== */}
-      {/* TAB 5: SESSION SETUP & SAVED CLUB ROSTER                             */}
+      {/* SLIDE-UP SESSION & SETTINGS SHEET (Session, Fees, Roster, Voice)     */}
       {/* ==================================================================== */}
-      {activeTab === "session" && (
-        <main className="p-2.5 space-y-3">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">Active & Past Sessions</h2>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => setShowEditSessionModal(true)}
-                  className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-bold px-2.5 py-1 rounded-lg text-[10px]"
-                >
-                  ✎ Edit Session
-                </button>
-                <button
-                  onClick={() => setShowNewSessionModal(true)}
-                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1 rounded-lg text-[10px]"
-                >
-                  + New Session
-                </button>
+      {showSettingsSheet && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          onClick={e => {
+            if (e.target === e.currentTarget) setShowSettingsSheet(false);
+          }}
+        >
+          <div className="bg-slate-950 border-t sm:border border-slate-800 rounded-t-2xl sm:rounded-2xl w-full max-w-lg max-h-[86vh] overflow-y-auto p-3 space-y-3 shadow-2xl">
+            <div className="flex items-center justify-between pb-1 border-b border-slate-800/80">
+              <div>
+                <h2 className="text-xs font-black uppercase tracking-wider text-white">Session & Settings</h2>
+                <p className="text-[10px] text-slate-400">Switch sessions, edit fees, manage roster & voice</p>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowSettingsSheet(false)}
+                className="bg-slate-900 border border-slate-700 text-slate-300 hover:text-white font-bold px-2 py-1 rounded-lg text-[11px]"
+              >
+                ✕
+              </button>
             </div>
-            <select
-              value={activeSessionId}
-              onChange={e => setActiveSessionId(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white"
-            >
-              {Object.values(sessions).map(s => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({(s.players || []).length}P · {(s.completedMatches || []).length}G)
-                </option>
-              ))}
-            </select>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[10px] font-black uppercase tracking-wider text-slate-400">Active & Past Sessions</h3>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSettingsSheet(false);
+                      setShowEditSessionModal(true);
+                    }}
+                    className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-bold px-2.5 py-1 rounded-lg text-[10px]"
+                  >
+                    ✎ Edit Session
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSettingsSheet(false);
+                      setShowNewSessionModal(true);
+                    }}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1 rounded-lg text-[10px]"
+                  >
+                    + New Session
+                  </button>
+                </div>
+              </div>
+              <select
+                value={activeSessionId}
+                onChange={e => setActiveSessionId(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white"
+              >
+                {Object.values(sessions).map(s => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({(s.players || []).length}P · {(s.completedMatches || []).length}G)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] font-bold text-white">🔊 Voice Court Announcer</div>
+                <div className="text-[10px] text-slate-400">Announce match calls out loud</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoiceEnabled(!voiceEnabled)}
+                className={`px-3 py-1 rounded-lg border text-[10px] font-black transition ${
+                  voiceEnabled
+                    ? "bg-amber-500 text-slate-950 border-amber-500"
+                    : "bg-slate-950 border-slate-700 text-slate-400"
+                }`}
+              >
+                {voiceEnabled ? "ON" : "OFF"}
+              </button>
+            </div>
+
+            <SessionFeeEditor
+              fees={session.fees}
+              onSaveFees={newFees => handleUpdateSessionSettings(session.name, newFees)}
+            />
+
+            <ClubRosterManager
+              roster={clubRoster}
+              setRoster={setClubRoster}
+              onQuickAddToSession={player => handleAddPlayersToSession([player], false)}
+              sessionPlayerNicks={new Set((session.players || []).map(p => p.nickname.trim().toLowerCase()))}
+            />
           </div>
-
-          <SessionFeeEditor
-            fees={session.fees}
-            onSaveFees={newFees => handleUpdateSessionSettings(session.name, newFees)}
-          />
-
-          <ClubRosterManager
-            roster={clubRoster}
-            setRoster={setClubRoster}
-            onQuickAddToSession={player => handleAddPlayersToSession([player], false)}
-            sessionPlayerNicks={new Set((session.players || []).map(p => p.nickname.trim().toLowerCase()))}
-          />
-        </main>
+        </div>
       )}
 
       {/* ==================================================================== */}
-      {/* COMPACT 5-TAB MOBILE NAVIGATION BAR                                  */}
+      {/* STREAMLINED 3-TAB MOBILE NAVIGATION BAR                              */}
       {/* ==================================================================== */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-950/95 backdrop-blur border-t border-slate-800 max-w-lg mx-auto">
-        <div className="grid grid-cols-5 py-1">
+        <div className="grid grid-cols-3 py-1.5 px-2">
           {[
-            { id: "courts", label: "Courts", icon: "🏟️" },
-            { id: "queue", label: "Queue", icon: "📋", badge: (session.matchQueue || []).length },
-            { id: "leaderboard", label: "Ranks", icon: "🏆" },
-            { id: "finance", label: "Finance", icon: "💰" },
-            { id: "session", label: "Setup", icon: "⚙️" }
+            { id: "courts", label: "Play", icon: "🏸", badge: (session.matchQueue || []).length },
+            { id: "players", label: "Players", icon: "👥" },
+            { id: "finance", label: "Pay", icon: "₱", badge: enrichedPlayers.filter(p => p.fin.balance > 0).length }
           ].map(tab => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`flex flex-col items-center justify-center py-0.5 relative transition ${
-                activeTab === tab.id ? "text-amber-400 font-black" : "text-slate-400 hover:text-slate-200 font-semibold"
+              className={`flex flex-col items-center justify-center py-1 rounded-xl relative transition ${
+                activeTab === tab.id ? "text-amber-400 bg-amber-500/10 font-black" : "text-slate-400 hover:text-slate-200 font-semibold"
               }`}
             >
-              <span className="text-sm">{tab.icon}</span>
-              <span className="text-[9px] mt-0.5">{tab.label}</span>
+              <span className="text-base leading-none">{tab.icon}</span>
+              <span className="text-[10px] mt-0.5">{tab.label}</span>
               {tab.badge > 0 && (
-                <span className="absolute top-0 right-3 bg-amber-500 text-slate-950 text-[8px] font-black px-1 rounded-full">
+                <span className={`absolute top-0.5 right-[24%] text-[8px] font-black px-1.5 rounded-full ${
+                  tab.id === "finance" ? "bg-emerald-500 text-slate-950" : "bg-amber-500 text-slate-950"
+                }`}>
                   {tab.badge}
                 </span>
               )}
@@ -2344,7 +2448,8 @@ function App() {
             setSessions(prev => ({ ...prev, [ns.id]: ns }));
             setActiveSessionId(ns.id);
             setShowNewSessionModal(false);
-            setActiveTab("queue");
+            setPlayersSubTab("queue");
+            setActiveTab("players");
           }}
         />
       )}
