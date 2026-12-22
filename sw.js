@@ -1,4 +1,4 @@
-const CACHE_NAME = "courtside-qm-v1";
+const CACHE_NAME = "courtside-qm-v2";
 const ASSETS = [
   "./",
   "./index.html",

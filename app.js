@@ -23,6 +23,7 @@ function createDefaultSession(name = "Badminton Session", courtCount = 2, fees =
   const courts = Array.from({ length: Math.max(1, Number(courtCount) || 2) }, (_, i) => ({
     id: `c_${i + 1}_${Date.now()}`,
     name: `Court ${i + 1}`,
+    status: "idle", // "idle" | "called" | "active"
     currentMatch: null
   }));
   return {
@@ -33,6 +34,8 @@ function createDefaultSession(name = "Badminton Session", courtCount = 2, fees =
     fees: {
       courtFeeMode: fees.courtFeeMode || "one_time", // "none" | "one_time" | "per_game"
       courtFeeAmount: Number(fees.courtFeeAmount) || 0,
+      clubFeeMode: fees.clubFeeMode || "none", // "none" | "one_time" | "per_game"
+      clubFeeAmount: Number(fees.clubFeeAmount) || 0,
       qmFeeMode: fees.qmFeeMode || "none", // "none" | "one_time" | "per_game"
       qmFeeAmount: Number(fees.qmFeeAmount) || 0,
       perGameFeeAmount: Number(fees.perGameFeeAmount) || 0
@@ -45,7 +48,7 @@ function createDefaultSession(name = "Badminton Session", courtCount = 2, fees =
 }
 
 function formatDuration(ms) {
-  if (!ms || ms < 0) return "0m";
+  if (!ms || ms < 0) return "0m 00s";
   const totalSec = Math.floor(ms / 1000);
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
@@ -57,7 +60,87 @@ function formatDuration(ms) {
 }
 
 // ============================================================================
-// FINANCIAL ENGINE (Itemized: Court Fee, QM Fee, Per-Game Fee, Shuttle Fee)
+// SESSION LEADERBOARD ENGINE (Rankings, Win%, Streaks, & Match Logs)
+// ============================================================================
+function computeSessionLeaderboard(session) {
+  const players = session?.players || [];
+  const matches = session?.completedMatches || [];
+
+  const statsMap = new Map();
+  players.forEach(p => {
+    statsMap.set(p.id, {
+      id: p.id,
+      nickname: p.nickname,
+      rating: p.rating,
+      wins: 0,
+      losses: 0,
+      games: 0,
+      streak: 0,
+      matches: []
+    });
+  });
+
+  matches.forEach((m, idx) => {
+    const matchNumber = idx + 1;
+    const teamA = m.teamA || [];
+    const teamB = m.teamB || [];
+
+    teamA.forEach(mp => {
+      if (!statsMap.has(mp.id)) {
+        statsMap.set(mp.id, { id: mp.id, nickname: mp.nickname, rating: mp.rating, wins: 0, losses: 0, games: 0, streak: 0, matches: [] });
+      }
+      const st = statsMap.get(mp.id);
+      const isWin = m.winner === "A";
+      st.games += 1;
+      if (isWin) {
+        st.wins += 1;
+        st.streak += 1;
+      } else {
+        st.losses += 1;
+        st.streak = 0;
+      }
+      st.matches.push({ ...m, matchNumber, isWin, myTeam: teamA, oppTeam: teamB });
+    });
+
+    teamB.forEach(mp => {
+      if (!statsMap.has(mp.id)) {
+        statsMap.set(mp.id, { id: mp.id, nickname: mp.nickname, rating: mp.rating, wins: 0, losses: 0, games: 0, streak: 0, matches: [] });
+      }
+      const st = statsMap.get(mp.id);
+      const isWin = m.winner === "B";
+      st.games += 1;
+      if (isWin) {
+        st.wins += 1;
+        st.streak += 1;
+      } else {
+        st.losses += 1;
+        st.streak = 0;
+      }
+      st.matches.push({ ...m, matchNumber, isWin, myTeam: teamB, oppTeam: teamA });
+    });
+  });
+
+  return Array.from(statsMap.values())
+    .map(st => {
+      const winPct = st.games > 0 ? Math.round((st.wins / st.games) * 100) : 0;
+      return {
+        ...st,
+        winPct,
+        winPctStr: `${winPct}%`
+      };
+    })
+    .sort((a, b) => {
+      if ((a.games > 0) !== (b.games > 0)) return b.games - a.games;
+      if (b.winPct !== a.winPct) return b.winPct - a.winPct;
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      if (a.losses !== b.losses) return a.losses - b.losses;
+      if (b.streak !== a.streak) return b.streak - a.streak;
+      return a.nickname.localeCompare(b.nickname);
+    });
+}
+
+// ============================================================================
+// FINANCIAL ENGINE (Strictly Separated: Court, Club, QM, Per-Game, Shuttle)
 // ============================================================================
 function computePlayerFinancials(session, player) {
   const fees = session?.fees || {};
@@ -75,35 +158,67 @@ function computePlayerFinancials(session, player) {
   let perGameTotal = 0;
   let shuttleTotal = 0;
 
-  playerMatches.forEach(m => {
+  const enrichedMatches = playerMatches.map(m => {
     const inTeamA = (m.teamA || []).some(mp => mp.id === player.id);
     const isWin = (inTeamA && m.winner === "A") || (!inTeamA && m.winner === "B");
     if (isWin) wins++;
     else losses++;
 
+    // Per-Game Fee strictly uses base per-game rate
     const matchBase = Number(m.basePerGameFee ?? fees.perGameFeeAmount ?? 0);
     const matchShuttle = Number(m.shuttleShares?.[player.id] ?? 0);
-    perGameTotal += matchBase;
-    shuttleTotal += matchShuttle;
+    const hasPlayerOverride = m.playerTotalOverrides && m.playerTotalOverrides[player.id] !== undefined;
+    const matchTotalForPlayer = hasPlayerOverride
+      ? Number(m.playerTotalOverrides[player.id])
+      : Math.round((matchBase + matchShuttle) * 100) / 100;
+
+    if (hasPlayerOverride) {
+      const effectiveBase = Math.min(matchBase, matchTotalForPlayer);
+      perGameTotal += effectiveBase;
+      shuttleTotal += Math.max(0, Math.round((matchTotalForPlayer - effectiveBase) * 100) / 100);
+    } else {
+      perGameTotal += matchBase;
+      shuttleTotal += matchShuttle;
+    }
+
+    return {
+      ...m,
+      inTeamA,
+      isWin,
+      matchBase,
+      matchShuttle,
+      matchTotalForPlayer
+    };
   });
 
   // Court Fee calculation (One-time triggers only if gamesPlayed >= 1)
   let courtTotal = 0;
+  const courtRate = Number(fees.courtFeeAmount) || 0;
   if (fees.courtFeeMode === "one_time" && hasPlayed) {
-    courtTotal = Number(fees.courtFeeAmount) || 0;
+    courtTotal = courtRate;
   } else if (fees.courtFeeMode === "per_game") {
-    courtTotal = gamesPlayed * (Number(fees.courtFeeAmount) || 0);
+    courtTotal = gamesPlayed * courtRate;
+  }
+
+  // Club Fee calculation (One-time triggers only if gamesPlayed >= 1)
+  let clubTotal = 0;
+  const clubRate = Number(fees.clubFeeAmount) || 0;
+  if (fees.clubFeeMode === "one_time" && hasPlayed) {
+    clubTotal = clubRate;
+  } else if (fees.clubFeeMode === "per_game") {
+    clubTotal = gamesPlayed * clubRate;
   }
 
   // QM Fee calculation (One-time triggers only if gamesPlayed >= 1)
   let qmTotal = 0;
+  const qmRate = Number(fees.qmFeeAmount) || 0;
   if (fees.qmFeeMode === "one_time" && hasPlayed) {
-    qmTotal = Number(fees.qmFeeAmount) || 0;
+    qmTotal = qmRate;
   } else if (fees.qmFeeMode === "per_game") {
-    qmTotal = gamesPlayed * (Number(fees.qmFeeAmount) || 0);
+    qmTotal = gamesPlayed * qmRate;
   }
 
-  const totalDue = Math.round((courtTotal + qmTotal + perGameTotal + shuttleTotal) * 100) / 100;
+  const totalDue = Math.round((courtTotal + clubTotal + qmTotal + perGameTotal + shuttleTotal) * 100) / 100;
   const totalPaid = Math.round((Number(player.totalPaid) || 0) * 100) / 100;
   const balance = Math.max(0, Math.round((totalDue - totalPaid) * 100) / 100);
 
@@ -111,8 +226,9 @@ function computePlayerFinancials(session, player) {
     gamesPlayed,
     wins,
     losses,
-    matches: playerMatches,
+    matches: enrichedMatches,
     courtTotal,
+    clubTotal,
     qmTotal,
     perGameTotal,
     shuttleTotal,
@@ -175,6 +291,8 @@ function App() {
     const initial = createDefaultSession("Session #1", 2, {
       courtFeeMode: "one_time",
       courtFeeAmount: 30,
+      clubFeeMode: "none",
+      clubFeeAmount: 0,
       qmFeeMode: "none",
       qmFeeAmount: 0,
       perGameFeeAmount: 15
@@ -189,7 +307,7 @@ function App() {
     return Object.keys(sessions)[0];
   });
 
-  // Public QR View state (from Firebase if opened by player on another device, or local)
+  // Public QR View state
   const [publicRemoteSession, setPublicRemoteSession] = useState(null);
 
   useEffect(() => {
@@ -202,7 +320,7 @@ function App() {
     return () => unsub();
   }, [isPublicView, publicSessionId]);
 
-  // Persist sessions to LocalStorage & mirror public snapshot to Firebase when online
+  // Persist sessions to LocalStorage & mirror public snapshot to Firebase
   useEffect(() => {
     if (isPublicView) return;
     try {
@@ -218,6 +336,13 @@ function App() {
         updatedAt: Date.now(),
         courts: current.courts || [],
         matchQueue: current.matchQueue || [],
+        completedMatches: (current.completedMatches || []).map(m => ({
+          id: m.id,
+          courtName: m.courtName,
+          teamA: m.teamA,
+          teamB: m.teamB,
+          winner: m.winner
+        })),
         players: (current.players || []).map(p => ({
           id: p.id,
           nickname: p.nickname,
@@ -249,26 +374,48 @@ function App() {
   // ==========================================================================
   // NAVIGATION & UI STATES
   // ==========================================================================
-  const [activeTab, setActiveTab] = useState("courts"); // "courts" | "queue" | "finance" | "session"
+  const [activeTab, setActiveTab] = useState("courts"); // "courts" | "queue" | "leaderboard" | "finance" | "session"
   const [voiceEnabled, setVoiceEnabled] = useState(true);
 
+  // Court Editing & Drag-to-Reorder States
+  const [renamingCourtId, setRenamingCourtId] = useState(null);
+  const [renamingCourtText, setRenamingCourtText] = useState("");
+  const [draggedCourtIdx, setDraggedCourtIdx] = useState(null);
+  const [liveFeeModalCourt, setLiveFeeModalCourt] = useState(null);
+
   // Pool & Queue Selection & Sorting
-  const [selectedIds, setSelectedIds] = useState([]); // Up to 4 player IDs: [0,1] = Team A, [2,3] = Team B
+  const [selectedIds, setSelectedIds] = useState([]);
   const [sortBy, setSortBy] = useState("wait"); // "wait" | "games" | "rating" | "name"
   const [sortAsc, setSortAsc] = useState(false);
   const [poolSearch, setPoolSearch] = useState("");
 
+  // Leaderboard Expandable Rows
+  const [expandedLeaderboardIds, setExpandedLeaderboardIds] = useState({});
+
+  // Finance Ledger Accordion, Search, Multi-Select & Completed Match Fee Modal State
+  const [expandedPlayerIds, setExpandedPlayerIds] = useState({});
+  const [editingHistoryMatch, setEditingHistoryMatch] = useState(null);
+  const [financeSearch, setFinanceSearch] = useState("");
+  const [selectedFinanceIds, setSelectedFinanceIds] = useState([]);
+  const [showGroupSettleModal, setShowGroupSettleModal] = useState(false);
+
+  useEffect(() => {
+    setSelectedFinanceIds([]);
+    setShowGroupSettleModal(false);
+  }, [activeSessionId]);
+
   // Modals
   const [showAddPlayerModal, setShowAddPlayerModal] = useState(false);
   const [showNewSessionModal, setShowNewSessionModal] = useState(false);
+  const [showEditSessionModal, setShowEditSessionModal] = useState(false);
   const [showQRModal, setShowQRModal] = useState(false);
   const [finishModalCourt, setFinishModalCourt] = useState(null);
   const [settleModalPlayer, setSettleModalPlayer] = useState(null);
   const [editingPlayerModal, setEditingPlayerModal] = useState(null);
-  const [swapQueueModal, setSwapQueueModal] = useState(null); // { matchId, slotIndex }
+  const [swapQueueModal, setSwapQueueModal] = useState(null);
 
   // ==========================================================================
-  // PLAYER STATUS DERIVATION (Available, Queued, Playing, Stop, Settled)
+  // PLAYER STATUS DERIVATION & LEADERBOARD COMPUTATION
   // ==========================================================================
   const enrichedPlayers = useMemo(() => {
     if (!session) return [];
@@ -293,8 +440,6 @@ function App() {
         effectiveStatus = "playing";
       } else if (queuedIds.has(p.id)) {
         effectiveStatus = "queued";
-      } else if (p.isSettled && fin.balance === 0 && effectiveStatus === "stopped") {
-        effectiveStatus = "settled";
       } else if (p.isSettled && fin.balance === 0 && effectiveStatus !== "available") {
         effectiveStatus = "settled";
       }
@@ -307,37 +452,31 @@ function App() {
     });
   }, [session, now]);
 
+  const sessionLeaderboard = useMemo(() => computeSessionLeaderboard(session), [session]);
+
   // Sorted & Filtered Pool Players
   const sortedPlayers = useMemo(() => {
     const q = poolSearch.trim().toLowerCase();
     const filtered = enrichedPlayers.filter(p => !q || p.nickname.toLowerCase().includes(q));
-
     const statusRank = { available: 1, queued: 2, playing: 3, stopped: 4, settled: 5 };
 
     return [...filtered].sort((a, b) => {
-      // Keep available players grouped cleanly at top unless sorting explicitly
       const rA = statusRank[a.effectiveStatus] || 9;
       const rB = statusRank[b.effectiveStatus] || 9;
       if (rA !== rB) return rA - rB;
 
       let cmp = 0;
-      if (sortBy === "wait") {
-        cmp = b.waitMs - a.waitMs; // Longest wait first by default
-      } else if (sortBy === "games") {
-        cmp = a.fin.gamesPlayed - b.fin.gamesPlayed; // Fewest games first
-      } else if (sortBy === "rating") {
-        cmp = window.getSkillInfo(b.rating).weight - window.getSkillInfo(a.rating).weight;
-      } else if (sortBy === "name") {
-        cmp = a.nickname.localeCompare(b.nickname);
-      }
+      if (sortBy === "wait") cmp = b.waitMs - a.waitMs;
+      else if (sortBy === "games") cmp = a.fin.gamesPlayed - b.fin.gamesPlayed;
+      else if (sortBy === "rating") cmp = window.getSkillInfo(b.rating).weight - window.getSkillInfo(a.rating).weight;
+      else if (sortBy === "name") cmp = a.nickname.localeCompare(b.nickname);
       return sortAsc ? -cmp : cmp;
     });
   }, [enrichedPlayers, poolSearch, sortBy, sortAsc]);
 
   const handleSortToggle = (field) => {
-    if (sortBy === field) {
-      setSortAsc(!sortAsc);
-    } else {
+    if (sortBy === field) setSortAsc(!sortAsc);
+    else {
       setSortBy(field);
       setSortAsc(false);
     }
@@ -362,7 +501,7 @@ function App() {
           id: `p_${timestamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
           nickname: cleanNick,
           rating: item.rating || "Intermediate",
-          status: "available", // "available" | "stopped"
+          status: "available",
           joinedAt: timestamp + idx,
           waitSince: timestamp + idx,
           totalPaid: 0,
@@ -423,9 +562,7 @@ function App() {
   const handleToggleSelectPlayer = (player) => {
     if (player.effectiveStatus !== "available") return;
     setSelectedIds(prev => {
-      if (prev.includes(player.id)) {
-        return prev.filter(id => id !== player.id);
-      }
+      if (prev.includes(player.id)) return prev.filter(id => id !== player.id);
       if (prev.length >= 4) return prev;
       return [...prev, player.id];
     });
@@ -456,7 +593,7 @@ function App() {
     setSelectedIds([]);
   };
 
-  // Weighted 1-Tap Auto-Match (Balances 6 skill tiers + prioritizes longest wait / fewest games)
+  // Weighted 1-Tap Auto-Match
   const handleAutoMatch = () => {
     const avail = enrichedPlayers.filter(p => p.effectiveStatus === "available");
     if (avail.length < 4) {
@@ -464,7 +601,6 @@ function App() {
       return;
     }
 
-    // Prioritize top 6 players by longest wait & fewest games, then find best 2v2 skill balance among 4 of them
     const candidates = [...avail]
       .sort((a, b) => (a.fin.gamesPlayed - b.fin.gamesPlayed) || (b.waitMs - a.waitMs))
       .slice(0, Math.min(6, avail.length));
@@ -476,7 +612,6 @@ function App() {
     };
     let bestDiff = Infinity;
 
-    // Evaluate combinations of 4 from candidates
     for (let i = 0; i < candidates.length; i++) {
       for (let j = i + 1; j < candidates.length; j++) {
         for (let k = j + 1; k < candidates.length; k++) {
@@ -513,12 +648,12 @@ function App() {
     setSelectedIds([]);
   };
 
-  // Dispatch match to court
-  const handleDispatchToCourt = (courtId, matchId = null) => {
+  // ==========================================================================
+  // COURT ACTIONS: CALL -> START MATCH -> LIVE FEE -> FINISH / CANCEL
+  // ==========================================================================
+  const handleCallMatchToCourt = (courtId, matchId = null) => {
     if (!session || !(session.matchQueue || []).length) return;
-    const idx = matchId
-      ? session.matchQueue.findIndex(m => m.id === matchId)
-      : 0;
+    const idx = matchId ? session.matchQueue.findIndex(m => m.id === matchId) : 0;
     if (idx === -1) return;
 
     const match = session.matchQueue[idx];
@@ -532,7 +667,22 @@ function App() {
       matchQueue: remainingQueue,
       courts: curr.courts.map(c =>
         c.id === courtId
-          ? { ...c, currentMatch: { ...match, startedAt: Date.now() } }
+          ? {
+              ...c,
+              status: "called",
+              currentMatch: {
+                ...match,
+                calledAt: Date.now(),
+                startedAt: null,
+                liveShuttleConfig: {
+                  splitMode: "per_player",
+                  inputAmount: "",
+                  selectedPayerIds: [...match.teamA, ...match.teamB].map(p => p.id),
+                  customAmounts: {},
+                  computedShares: {}
+                }
+              }
+            }
           : c
       )
     }));
@@ -542,7 +692,21 @@ function App() {
     }
   };
 
-  // Cancel / Return active court match back to front of queue
+  const handleStartCourtMatch = (courtId) => {
+    updateSession(curr => ({
+      ...curr,
+      courts: curr.courts.map(c =>
+        c.id === courtId && c.currentMatch
+          ? {
+              ...c,
+              status: "active",
+              currentMatch: { ...c.currentMatch, startedAt: Date.now() }
+            }
+          : c
+      )
+    }));
+  };
+
   const handleCancelCourtMatch = (courtId) => {
     const court = session.courts.find(c => c.id === courtId);
     if (!court || !court.currentMatch) return;
@@ -555,38 +719,60 @@ function App() {
     updateSession(curr => ({
       ...curr,
       matchQueue: [restoredMatch, ...(curr.matchQueue || [])],
-      courts: curr.courts.map(c => c.id === courtId ? { ...c, currentMatch: null } : c)
+      courts: curr.courts.map(c =>
+        c.id === courtId ? { ...c, status: "idle", currentMatch: null } : c
+      )
     }));
   };
 
-  // Complete Match (1-Tap W/L Winner + 3-Mode Shuttlecock Split)
-  const handleCompleteMatch = ({ courtId, winner, shuttleShares }) => {
+  const handleSaveLiveCourtFee = (courtId, liveConfig) => {
+    updateSession(curr => ({
+      ...curr,
+      courts: curr.courts.map(c =>
+        c.id === courtId && c.currentMatch
+          ? {
+              ...c,
+              currentMatch: {
+                ...c.currentMatch,
+                liveShuttleConfig: liveConfig
+              }
+            }
+          : c
+      )
+    }));
+    setLiveFeeModalCourt(null);
+  };
+
+  const handleCompleteMatch = ({ courtId, winner, shuttleShares, feeConfig }) => {
     const court = session.courts.find(c => c.id === courtId);
     if (!court || !court.currentMatch) return;
     const match = court.currentMatch;
     const finishedAt = Date.now();
     const basePerGameFee = Number(session.fees?.perGameFeeAmount) || 0;
-
     const totalShuttle = Object.values(shuttleShares || {}).reduce((s, v) => s + (Number(v) || 0), 0);
 
     const completedRecord = {
       id: "cm_" + finishedAt,
       courtName: court.name,
-      startedAt: match.startedAt || finishedAt,
+      startedAt: match.startedAt || match.calledAt || finishedAt,
       finishedAt,
       teamA: match.teamA,
       teamB: match.teamB,
       winner, // "A" | "B"
       basePerGameFee,
       shuttleShares, // { [playerId]: amount }
-      totalShuttle
+      feeConfig: feeConfig || null,
+      totalShuttle,
+      playerTotalOverrides: {}
     };
 
     const participantIds = new Set([...match.teamA, ...match.teamB].map(p => p.id));
 
     updateSession(curr => ({
       ...curr,
-      courts: curr.courts.map(c => c.id === courtId ? { ...c, currentMatch: null } : c),
+      courts: curr.courts.map(c =>
+        c.id === courtId ? { ...c, status: "idle", currentMatch: null } : c
+      ),
       completedMatches: [...(curr.completedMatches || []), completedRecord],
       players: (curr.players || []).map(p =>
         participantIds.has(p.id)
@@ -598,23 +784,94 @@ function App() {
     setFinishModalCourt(null);
   };
 
-  // Flip W/L on a completed match
-  const handleFlipCompletedWinner = (matchId) => {
-    updateSession(curr => ({
-      ...curr,
-      completedMatches: (curr.completedMatches || []).map(m =>
-        m.id === matchId ? { ...m, winner: m.winner === "A" ? "B" : "A" } : m
-      )
-    }));
+  const handleUpdateCompletedMatchFees = ({ matchId, shuttleShares, feeConfig }) => {
+    const totalShuttle = Object.values(shuttleShares || {}).reduce((s, v) => s + (Number(v) || 0), 0);
+    updateSession(curr => {
+      const targetMatch = (curr.completedMatches || []).find(m => m.id === matchId);
+      const participantIds = targetMatch
+        ? new Set([...(targetMatch.teamA || []), ...(targetMatch.teamB || [])].map(p => p.id))
+        : new Set();
+
+      return {
+        ...curr,
+        completedMatches: (curr.completedMatches || []).map(m =>
+          m.id === matchId
+            ? {
+                ...m,
+                shuttleShares,
+                feeConfig,
+                totalShuttle,
+                playerTotalOverrides: {}
+              }
+            : m
+        ),
+        players: (curr.players || []).map(p =>
+          participantIds.has(p.id) ? { ...p, isSettled: false } : p
+        )
+      };
+    });
+    setEditingHistoryMatch(null);
   };
 
-  // Add / Remove Courts
+  // Update Session Name & Fees (Reflects immediately across all players, matches & ledgers)
+  const handleUpdateSessionSettings = (newName, newFees) => {
+    updateSession(curr => {
+      const newPerGameRate = Number(newFees?.perGameFeeAmount) || 0;
+      const updatedCompletedMatches = (curr.completedMatches || []).map(m => ({
+        ...m,
+        basePerGameFee: newPerGameRate
+      }));
+      const updatedSession = {
+        ...curr,
+        name: newName.trim() || curr.name,
+        fees: newFees,
+        completedMatches: updatedCompletedMatches
+      };
+      const updatedPlayers = (curr.players || []).map(p => {
+        const fin = computePlayerFinancials(updatedSession, p);
+        const stillSettled = p.isSettled && fin.balance === 0 && fin.totalDue > 0;
+        return { ...p, isSettled: stillSettled };
+      });
+      return { ...updatedSession, players: updatedPlayers };
+    });
+    setShowEditSessionModal(false);
+  };
+
+  const handleSaveCourtName = (courtId) => {
+    const trimmed = renamingCourtText.trim();
+    if (!trimmed) {
+      setRenamingCourtId(null);
+      return;
+    }
+    updateSession(curr => ({
+      ...curr,
+      courts: (curr.courts || []).map(c =>
+        c.id === courtId ? { ...c, name: trimmed } : c
+      )
+    }));
+    setRenamingCourtId(null);
+  };
+
+  const handleReorderCourts = (fromIdx, toIdx) => {
+    if (fromIdx === null || toIdx === null || fromIdx === toIdx) return;
+    updateSession(curr => {
+      const list = [...(curr.courts || [])];
+      if (toIdx < 0 || toIdx >= list.length) return curr;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return { ...curr, courts: list };
+    });
+  };
+
   const handleAddCourt = () => {
     updateSession(curr => {
       const nextNum = (curr.courts?.length || 0) + 1;
       return {
         ...curr,
-        courts: [...(curr.courts || []), { id: `c_${nextNum}_${Date.now()}`, name: `Court ${nextNum}`, currentMatch: null }]
+        courts: [
+          ...(curr.courts || []),
+          { id: `c_${nextNum}_${Date.now()}`, name: `Court ${nextNum}`, status: "idle", currentMatch: null }
+        ]
       };
     });
   };
@@ -631,7 +888,15 @@ function App() {
     });
   };
 
-  // Queue Reorder & Remove
+  const handleFlipCompletedWinner = (matchId) => {
+    updateSession(curr => ({
+      ...curr,
+      completedMatches: (curr.completedMatches || []).map(m =>
+        m.id === matchId ? { ...m, winner: m.winner === "A" ? "B" : "A" } : m
+      )
+    }));
+  };
+
   const handleMoveQueue = (index, dir) => {
     updateSession(curr => {
       const q = [...(curr.matchQueue || [])];
@@ -656,17 +921,12 @@ function App() {
         if (m.id !== matchId) return m;
         const all = [...m.teamA, ...m.teamB];
         all[slotIndex] = { id: newPlayer.id, nickname: newPlayer.nickname, rating: newPlayer.rating };
-        return {
-          ...m,
-          teamA: [all[0], all[1]],
-          teamB: [all[2], all[3]]
-        };
+        return { ...m, teamA: [all[0], all[1]], teamB: [all[2], all[3]] };
       })
     }));
     setSwapQueueModal(null);
   };
 
-  // Settlement Actions
   const handleSettlePlayer = (playerId, amountPaid, method, markStopped) => {
     updateSession(curr => ({
       ...curr,
@@ -698,41 +958,116 @@ function App() {
     }));
   };
 
-  // Session Financial Aggregates (Divided by Court, QM, Per-Game, Shuttlecock)
+  const handleGroupSettlePlayers = (playerIds, method, markStopped) => {
+    const idSet = new Set(playerIds);
+    updateSession(curr => ({
+      ...curr,
+      players: (curr.players || []).map(p => {
+        if (!idSet.has(p.id)) return p;
+        const fin = computePlayerFinancials(curr, p);
+        if (fin.balance <= 0) return p;
+        return {
+          ...p,
+          totalPaid: fin.totalDue,
+          isSettled: true,
+          paymentMethod: method || p.paymentMethod || "Cash",
+          status: markStopped ? "stopped" : p.status
+        };
+      })
+    }));
+    setSelectedFinanceIds([]);
+    setShowGroupSettleModal(false);
+  };
+
+  // Session Financial Aggregates & Active Fee Category Flags
   const sessionFinancialSummary = useMemo(() => {
     let courtTotal = 0;
+    let clubTotal = 0;
     let qmTotal = 0;
     let perGameTotal = 0;
     let shuttleTotal = 0;
     let grandTotal = 0;
     let collectedTotal = 0;
+    let totalPlayerGames = 0;
 
     enrichedPlayers.forEach(p => {
       courtTotal += p.fin.courtTotal;
+      clubTotal += p.fin.clubTotal;
       qmTotal += p.fin.qmTotal;
       perGameTotal += p.fin.perGameTotal;
       shuttleTotal += p.fin.shuttleTotal;
       grandTotal += p.fin.totalDue;
       collectedTotal += p.fin.totalPaid;
+      totalPlayerGames += p.fin.gamesPlayed;
     });
+
+    const fees = session?.fees || {};
+    const courtRate = Number(fees.courtFeeAmount) || 0;
+    const clubRate = Number(fees.clubFeeAmount) || 0;
+    const qmRate = Number(fees.qmFeeAmount) || 0;
+    const perGameRate = Number(fees.perGameFeeAmount) || 0;
+
+    const hasCourtFee = (fees.courtFeeMode !== "none" && courtRate > 0) || courtTotal > 0;
+    const hasClubFee = (fees.clubFeeMode !== "none" && clubRate > 0) || clubTotal > 0;
+    const hasQmFee = (fees.qmFeeMode !== "none" && qmRate > 0) || qmTotal > 0;
+    const hasPerGameFee = perGameRate > 0 || perGameTotal > 0;
+    const hasShuttleFee = shuttleTotal > 0;
+
+    const courtModeNote =
+      fees.courtFeeMode === "one_time"
+        ? `One-Time · ₱${courtRate}`
+        : fees.courtFeeMode === "per_game"
+        ? `Per Game · ₱${courtRate} × ${totalPlayerGames}G`
+        : "";
+
+    const clubModeNote =
+      fees.clubFeeMode === "one_time"
+        ? `One-Time · ₱${clubRate}`
+        : fees.clubFeeMode === "per_game"
+        ? `Per Game · ₱${clubRate} × ${totalPlayerGames}G`
+        : "";
+
+    const qmModeNote =
+      fees.qmFeeMode === "one_time"
+        ? `One-Time · ₱${qmRate}`
+        : fees.qmFeeMode === "per_game"
+        ? `Per Game · ₱${qmRate} × ${totalPlayerGames}G`
+        : "";
 
     const pendingTotal = Math.max(0, Math.round((grandTotal - collectedTotal) * 100) / 100);
     return {
       courtTotal: Math.round(courtTotal * 100) / 100,
+      clubTotal: Math.round(clubTotal * 100) / 100,
       qmTotal: Math.round(qmTotal * 100) / 100,
       perGameTotal: Math.round(perGameTotal * 100) / 100,
       shuttleTotal: Math.round(shuttleTotal * 100) / 100,
       grandTotal: Math.round(grandTotal * 100) / 100,
       collectedTotal: Math.round(collectedTotal * 100) / 100,
-      pendingTotal
+      pendingTotal,
+      totalPlayerGames,
+      courtFeeMode: fees.courtFeeMode || "none",
+      courtRate,
+      clubFeeMode: fees.clubFeeMode || "none",
+      clubRate,
+      qmFeeMode: fees.qmFeeMode || "none",
+      qmRate,
+      perGameRate,
+      courtModeNote,
+      clubModeNote,
+      qmModeNote,
+      hasCourtFee,
+      hasClubFee,
+      hasQmFee,
+      hasPerGameFee,
+      hasShuttleFee
     };
-  }, [enrichedPlayers]);
+  }, [enrichedPlayers, session]);
 
   // ==========================================================================
   // PUBLIC QR LIVE BOARD (?view=public&session=ID)
   // ==========================================================================
   if (isPublicView) {
-    return <PublicLiveBoard session={session} now={now} isOnline={isOnline} />;
+    return <PublicLiveBoard session={session} now={now} />;
   }
 
   if (!session) return null;
@@ -741,31 +1076,38 @@ function App() {
   const stoppedCount = enrichedPlayers.filter(p => p.effectiveStatus === "stopped" || p.effectiveStatus === "settled").length;
 
   return (
-    <div className="max-w-lg mx-auto min-h-screen flex flex-col pb-24 bg-slate-950">
-      {/* TOP APP BAR */}
-      <header className="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800/90 px-4 py-3 flex items-center justify-between gap-2">
+    <div className="max-w-lg mx-auto min-h-screen flex flex-col pb-16 bg-slate-950 text-xs">
+      {/* COMPACT TOP APP BAR WITH EDIT SESSION TRIGGER */}
+      <header className="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800/90 px-3 py-2 flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="text-lg">🏸</span>
-            <h1 className="font-black text-base text-white truncate">{session.name}</h1>
+          <div className="flex items-center gap-1.5">
+            <span className="text-sm">🏸</span>
+            <h1 className="font-black text-sm text-white truncate">{session.name}</h1>
+            <button
+              onClick={() => setShowEditSessionModal(true)}
+              className="text-slate-400 hover:text-amber-400 text-[11px] px-1"
+              title="Edit session name & fees"
+            >
+              ✎
+            </button>
           </div>
-          <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5">
-            <span className={`inline-flex items-center gap-1 font-semibold ${isOnline ? "text-emerald-400" : "text-amber-400"}`}>
+          <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+            <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? "text-emerald-400" : "text-amber-400"}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-amber-400"}`}></span>
-              {isOnline ? "Online (QR Live)" : "Offline Mode"}
+              {isOnline ? "Live" : "Offline"}
             </span>
             <span>•</span>
-            <span>{enrichedPlayers.length} Players</span>
+            <span>{enrichedPlayers.length}P</span>
             <span>•</span>
-            <span>{(session.completedMatches || []).length} Games</span>
+            <span>{(session.completedMatches || []).length}G</span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={() => setVoiceEnabled(!voiceEnabled)}
             title="Toggle Voice Court Announcer"
-            className={`p-2 rounded-xl border text-xs font-bold transition ${
+            className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition ${
               voiceEnabled
                 ? "bg-amber-500/15 border-amber-500/40 text-amber-400"
                 : "bg-slate-900 border-slate-800 text-slate-500"
@@ -775,13 +1117,13 @@ function App() {
           </button>
           <button
             onClick={() => setShowQRModal(true)}
-            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1"
+            className="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-white px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1"
           >
             <span>📱</span> QR
           </button>
           <button
             onClick={() => setShowNewSessionModal(true)}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-2 rounded-xl text-xs font-bold"
+            className="bg-emerald-600 hover:bg-emerald-500 text-white px-2 py-1 rounded-lg text-[10px] font-black"
           >
             + Session
           </button>
@@ -792,142 +1134,249 @@ function App() {
       {/* TAB 1: COURTS                                                        */}
       {/* ==================================================================== */}
       {activeTab === "courts" && (
-        <main className="p-4 space-y-4">
-          {/* Quick Status Banner */}
-          <div className="flex items-center justify-between bg-slate-900/90 border border-slate-800 px-3.5 py-2.5 rounded-2xl text-xs">
-            <div className="flex items-center gap-3">
-              <span><strong className="text-emerald-400">{availCount}</strong> Avail</span>
-              <span>•</span>
-              <span><strong className="text-indigo-400">{(session.matchQueue || []).length}</strong> Queued</span>
+        <main className="p-2.5 space-y-2.5">
+          <div className="flex items-center justify-between bg-slate-900 border border-slate-800 px-2.5 py-1.5 rounded-xl text-[10px]">
+            <div className="flex items-center gap-2 font-bold">
+              <span className="text-emerald-400">AVAIL: {availCount}</span>
+              <span className="text-slate-700">|</span>
+              <span className="text-indigo-400">QUEUED: {(session.matchQueue || []).length}</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 onClick={handleAutoMatch}
                 disabled={availCount < 4}
-                className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-bold px-2.5 py-1 rounded-lg text-[11px] transition"
+                className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black px-2 py-1 rounded-lg text-[10px] transition"
               >
-                ⚡ Auto-Queue
+                ⚡ Auto
               </button>
               <button
                 onClick={handleAddCourt}
-                className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold px-2.5 py-1 rounded-lg text-[11px] border border-slate-700"
+                className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold px-2 py-1 rounded-lg text-[10px] border border-slate-700"
               >
                 + Court
               </button>
             </div>
           </div>
 
-          {/* Courts Grid */}
-          <div className="space-y-3.5">
-            {(session.courts || []).map(court => {
+          <div className="space-y-2">
+            {(session.courts || []).map((court, cIdx) => {
               const m = court.currentMatch;
-              const elapsed = m ? now - (m.startedAt || now) : 0;
+              const courtStatus = m ? (court.status === "called" ? "called" : "active") : "idle";
+              const elapsed = m && courtStatus === "active" ? now - (m.startedAt || now) : 0;
+
+              const liveShares = m?.liveShuttleConfig?.computedShares || {};
+              const liveTotalExtra = Object.values(liveShares).reduce((s, v) => s + (Number(v) || 0), 0);
 
               return (
-                <div key={court.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-lg">
-                  {/* Court Header */}
-                  <div className="px-4 py-2.5 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="font-black text-sm text-white uppercase tracking-wide">{court.name}</span>
-                      {m ? (
-                        <span className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 text-[10px] font-black px-2 py-0.5 rounded-full">
-                          IN GAME · {formatDuration(elapsed)}
-                        </span>
-                      ) : (
-                        <span className="bg-slate-800 text-slate-400 text-[10px] font-bold px-2 py-0.5 rounded-full">
-                          OPEN
-                        </span>
-                      )}
-                    </div>
+                <div
+                  key={court.id}
+                  draggable
+                  onDragStart={() => setDraggedCourtIdx(cIdx)}
+                  onDragOver={e => e.preventDefault()}
+                  onDrop={() => {
+                    handleReorderCourts(draggedCourtIdx, cIdx);
+                    setDraggedCourtIdx(null);
+                  }}
+                  onDragEnd={() => setDraggedCourtIdx(null)}
+                  className={`bg-slate-900 border rounded-xl overflow-hidden shadow transition ${
+                    draggedCourtIdx === cIdx
+                      ? "border-amber-500 opacity-60"
+                      : courtStatus === "called"
+                      ? "border-amber-500/60"
+                      : courtStatus === "active"
+                      ? "border-emerald-500/50"
+                      : "border-slate-800"
+                  }`}
+                >
+                  <div className="px-2.5 py-1.5 bg-slate-900/90 border-b border-slate-800/80 flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="cursor-grab active:cursor-grabbing text-slate-500 hover:text-amber-400 text-xs select-none"
+                        title="Drag to reorder courts"
+                      >
+                        ⋮⋮
+                      </span>
 
-                    <div className="flex items-center gap-1.5">
-                      {m ? (
-                        <>
+                      {renamingCourtId === court.id ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={renamingCourtText}
+                            onChange={e => setRenamingCourtText(e.target.value)}
+                            onKeyDown={e => e.key === "Enter" && handleSaveCourtName(court.id)}
+                            className="bg-slate-950 border border-amber-500 rounded px-1.5 py-0.5 text-[11px] font-black text-white w-24"
+                          />
                           <button
-                            onClick={() => window.announceCourtMatch(court.name, m.teamA, m.teamB)}
-                            className="bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 px-2 py-1 rounded-lg text-[11px] font-bold"
-                            title="Re-announce players"
+                            onClick={() => handleSaveCourtName(court.id)}
+                            className="bg-emerald-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded"
                           >
-                            📢 Call
+                            ✓
                           </button>
                           <button
-                            onClick={() => handleCancelCourtMatch(court.id)}
-                            className="bg-slate-800 hover:bg-slate-700 text-slate-400 px-2 py-1 rounded-lg text-[11px] font-bold"
-                            title="Return match to queue"
-                          >
-                            ↩
-                          </button>
-                        </>
-                      ) : (
-                        (session.courts || []).length > 1 && (
-                          <button
-                            onClick={() => handleRemoveCourt(court.id)}
-                            className="text-slate-600 hover:text-rose-400 px-1.5 py-0.5 text-xs"
-                            title="Remove court"
+                            onClick={() => setRenamingCourtId(null)}
+                            className="bg-slate-800 text-slate-300 text-[9px] font-bold px-1.5 py-0.5 rounded"
                           >
                             ✕
                           </button>
-                        )
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="font-black text-xs text-white uppercase tracking-wide truncate">
+                            {court.name}
+                          </span>
+                          <button
+                            onClick={() => {
+                              setRenamingCourtId(court.id);
+                              setRenamingCourtText(court.name);
+                            }}
+                            className="text-slate-500 hover:text-amber-400 text-[10px]"
+                            title="Edit court name"
+                          >
+                            ✎
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {courtStatus === "called" && (
+                        <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[9px] font-black px-1.5 py-0.5 rounded-full animate-pulse">
+                          CALLED
+                        </span>
+                      )}
+                      {courtStatus === "active" && (
+                        <span className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 text-[9px] font-black px-1.5 py-0.5 rounded-full">
+                          {formatDuration(elapsed)}
+                        </span>
+                      )}
+                      {courtStatus === "idle" && (
+                        <span className="bg-slate-800 text-slate-400 text-[9px] font-bold px-1.5 py-0.5 rounded-full">
+                          OPEN
+                        </span>
+                      )}
+
+                      {(session.courts || []).length > 1 && (
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            onClick={() => handleReorderCourts(cIdx, cIdx - 1)}
+                            disabled={cIdx === 0}
+                            className="text-[9px] bg-slate-800 hover:bg-slate-700 disabled:opacity-25 text-slate-300 px-1 py-0.5 rounded"
+                          >
+                            ▲
+                          </button>
+                          <button
+                            onClick={() => handleReorderCourts(cIdx, cIdx + 1)}
+                            disabled={cIdx === (session.courts || []).length - 1}
+                            className="text-[9px] bg-slate-800 hover:bg-slate-700 disabled:opacity-25 text-slate-300 px-1 py-0.5 rounded"
+                          >
+                            ▼
+                          </button>
+                        </div>
+                      )}
+
+                      {courtStatus === "idle" && (session.courts || []).length > 1 && (
+                        <button
+                          onClick={() => handleRemoveCourt(court.id)}
+                          className="text-slate-600 hover:text-rose-400 px-1 text-[10px]"
+                        >
+                          ✕
+                        </button>
                       )}
                     </div>
                   </div>
 
-                  {/* Court Body */}
                   {m ? (
-                    <div className="p-4 space-y-3">
-                      <div className="grid grid-cols-11 items-center gap-2 bg-slate-950 p-3 rounded-xl border border-slate-800/90">
-                        <div className="col-span-5 space-y-1">
-                          <div className="text-[10px] font-black text-sky-400 uppercase">Team A</div>
+                    <div className="p-2.5 space-y-2">
+                      <div className="grid grid-cols-11 items-center gap-1.5 bg-slate-950 px-2.5 py-2 rounded-lg border border-slate-800/90">
+                        <div className="col-span-5 space-y-0.5">
                           {m.teamA.map(p => (
-                            <div key={p.id} className="text-sm font-bold text-white truncate">
-                              {p.nickname} <span className="text-[10px] text-slate-500 font-normal">({window.getSkillInfo(p.rating).short})</span>
+                            <div key={p.id} className="text-[11px] font-bold text-sky-300 truncate">
+                              {p.nickname} <span className="text-[9px] text-slate-500 font-normal">({window.getSkillInfo(p.rating).short})</span>
                             </div>
                           ))}
                         </div>
-                        <div className="col-span-1 text-center font-black text-xs text-slate-600">VS</div>
-                        <div className="col-span-5 space-y-1 text-right">
-                          <div className="text-[10px] font-black text-rose-400 uppercase">Team B</div>
+                        <div className="col-span-1 text-center font-black text-[10px] text-slate-600">VS</div>
+                        <div className="col-span-5 space-y-0.5 text-right">
                           {m.teamB.map(p => (
-                            <div key={p.id} className="text-sm font-bold text-white truncate">
-                              <span className="text-[10px] text-slate-500 font-normal">({window.getSkillInfo(p.rating).short})</span> {p.nickname}
+                            <div key={p.id} className="text-[11px] font-bold text-rose-300 truncate">
+                              <span className="text-[9px] text-slate-500 font-normal">({window.getSkillInfo(p.rating).short})</span> {p.nickname}
                             </div>
                           ))}
                         </div>
                       </div>
 
-                      <button
-                        onClick={() => setFinishModalCourt(court)}
-                        className="w-full bg-rose-600 hover:bg-rose-500 text-white font-black py-2.5 rounded-xl text-xs uppercase tracking-wider shadow transition"
-                      >
-                        🏁 Finish Match & Record Winner
-                      </button>
+                      {courtStatus === "called" && (
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <button
+                            onClick={() => window.announceCourtMatch(court.name, m.teamA, m.teamB)}
+                            className="col-span-4 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-black py-1.5 rounded-lg text-[10px] uppercase"
+                          >
+                            📢 Again
+                          </button>
+                          <button
+                            onClick={() => handleStartCourtMatch(court.id)}
+                            className="col-span-5 bg-emerald-600 hover:bg-emerald-500 text-white font-black py-1.5 rounded-lg text-[10px] uppercase shadow"
+                          >
+                            ▶ Start Match
+                          </button>
+                          <button
+                            onClick={() => handleCancelCourtMatch(court.id)}
+                            className="col-span-3 bg-slate-800 hover:bg-rose-950/70 border border-slate-700 text-slate-300 hover:text-rose-300 font-bold py-1.5 rounded-lg text-[10px] uppercase"
+                          >
+                            ✕ Cancel
+                          </button>
+                        </div>
+                      )}
+
+                      {courtStatus === "active" && (
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <button
+                            onClick={() => setLiveFeeModalCourt(court)}
+                            className="col-span-5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold py-1.5 px-2 rounded-lg text-[10px] flex items-center justify-center gap-1"
+                          >
+                            <span>🏸</span>
+                            <span>{liveTotalExtra > 0 ? `₱${liveTotalExtra}` : "+ Fee"}</span>
+                            <span className="text-[9px]">✎</span>
+                          </button>
+
+                          <button
+                            onClick={() => setFinishModalCourt(court)}
+                            className="col-span-5 bg-rose-600 hover:bg-rose-500 text-white font-black py-1.5 px-2 rounded-lg text-[10px] uppercase shadow"
+                          >
+                            🏁 Finish
+                          </button>
+
+                          <button
+                            onClick={() => handleCancelCourtMatch(court.id)}
+                            className="col-span-2 bg-slate-800 hover:bg-rose-950/70 border border-slate-700 text-slate-400 hover:text-rose-300 font-bold py-1.5 rounded-lg text-[10px]"
+                            title="Cancel match"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : (
-                    <div className="p-4">
+                    <div className="p-2.5">
                       {(session.matchQueue || []).length > 0 ? (
-                        <div className="space-y-2.5">
-                          <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 text-xs flex items-center justify-between">
-                            <div>
-                              <span className="text-[10px] font-black text-amber-400 uppercase block">Up Next (#1 in Queue)</span>
-                              <span className="font-bold text-slate-200">
-                                {session.matchQueue[0].teamA.map(p => p.nickname).join(" & ")}
-                              </span>
-                              <span className="text-slate-500 mx-1.5">vs</span>
-                              <span className="font-bold text-slate-200">
-                                {session.matchQueue[0].teamB.map(p => p.nickname).join(" & ")}
-                              </span>
-                            </div>
+                        <div className="flex items-center justify-between gap-2 bg-slate-950/80 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                          <div className="min-w-0 truncate text-[11px]">
+                            <span className="text-[9px] font-black text-amber-400 mr-1.5">#1</span>
+                            <span className="font-bold text-slate-200">{session.matchQueue[0].teamA.map(p => p.nickname).join("/")}</span>
+                            <span className="text-slate-500 mx-1">vs</span>
+                            <span className="font-bold text-slate-200">{session.matchQueue[0].teamB.map(p => p.nickname).join("/")}</span>
                           </div>
                           <button
-                            onClick={() => handleDispatchToCourt(court.id)}
-                            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-black py-2.5 rounded-xl text-xs uppercase tracking-wider shadow transition"
+                            onClick={() => handleCallMatchToCourt(court.id)}
+                            className="shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white font-black px-2.5 py-1 rounded-lg text-[10px] uppercase"
                           >
-                            ▶ Call Next Match to {court.name}
+                            📢 Call
                           </button>
                         </div>
                       ) : (
-                        <div className="text-center py-4 text-xs text-slate-500">
-                          Court is free. Build a match in <strong>Pool & Queue</strong> or tap <strong>⚡ Auto-Queue</strong>.
+                        <div className="text-center py-1.5 text-[11px] text-slate-500">
+                          Court open · Queue a match in <strong>Pool & Queue</strong>
                         </div>
                       )}
                     </div>
@@ -937,28 +1386,25 @@ function App() {
             })}
           </div>
 
-          {/* Upcoming Queue Preview inside Courts Tab */}
           {(session.matchQueue || []).length > 0 && (
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-black uppercase tracking-wider text-slate-400">
-                  Upcoming Queue ({session.matchQueue.length})
+                <h3 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                  Up Next ({session.matchQueue.length})
                 </h3>
                 <button
                   onClick={() => setActiveTab("queue")}
-                  className="text-[11px] font-bold text-amber-400 hover:underline"
+                  className="text-[10px] font-bold text-amber-400 hover:underline"
                 >
-                  Manage Queue →
+                  Manage →
                 </button>
               </div>
               {session.matchQueue.slice(0, 3).map((m, i) => (
-                <div key={m.id} className="bg-slate-950 border border-slate-800 px-3 py-2 rounded-xl flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2 truncate">
-                    <span className="bg-slate-800 text-amber-400 font-black px-2 py-0.5 rounded text-[11px]">#{i + 1}</span>
-                    <span className="font-semibold text-slate-200 truncate">
-                      {m.teamA.map(p => p.nickname).join("/")} vs {m.teamB.map(p => p.nickname).join("/")}
-                    </span>
-                  </div>
+                <div key={m.id} className="bg-slate-950 border border-slate-800 px-2.5 py-1 rounded-lg flex items-center gap-2 text-[11px]">
+                  <span className="text-amber-400 font-black text-[10px]">#{i + 1}</span>
+                  <span className="font-semibold text-slate-200 truncate">
+                    {m.teamA.map(p => p.nickname).join("/")} vs {m.teamB.map(p => p.nickname).join("/")}
+                  </span>
                 </div>
               ))}
             </div>
@@ -971,162 +1417,161 @@ function App() {
       {/* ==================================================================== */}
       {activeTab === "queue" && (
         <main className="flex-1 flex flex-col">
-          {/* Sticky Action Bar for Match Building */}
-          <div className="sticky top-[57px] z-20 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-4 py-2.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                onClick={() => setShowAddPlayerModal(true)}
-                className="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-3 py-2 rounded-xl text-xs flex items-center gap-1 shadow"
-              >
-                <span>+</span> Add Players
-              </button>
+          <div className="sticky top-[49px] z-20 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="inline-flex items-center gap-1.5 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg text-[10px] font-black">
+                <span className="text-emerald-400">AVAIL: {availCount}</span>
+                {stoppedCount > 0 && (
+                  <>
+                    <span className="text-slate-700">|</span>
+                    <span className="text-amber-400">⏹ {stoppedCount}</span>
+                  </>
+                )}
+              </div>
 
-              <button
-                onClick={handleAutoMatch}
-                disabled={availCount < 4}
-                className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black px-3 py-2 rounded-xl text-xs flex items-center gap-1 shadow"
-              >
-                <span>⚡</span> Auto (4)
-              </button>
-
-              <button
-                onClick={handleBuildManualMatch}
-                disabled={selectedIds.length !== 4}
-                className={`font-black px-3 py-2 rounded-xl text-xs flex items-center gap-1 shadow transition ${
-                  selectedIds.length === 4
-                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950 animate-pulse"
-                    : "bg-slate-800 text-slate-400"
-                }`}
-              >
-                <span>🏸</span> Queue ({selectedIds.length}/4)
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setShowAddPlayerModal(true)}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-2 py-1 rounded-lg text-[10px]"
+                >
+                  + Add
+                </button>
+                <button
+                  onClick={handleAutoMatch}
+                  disabled={availCount < 4}
+                  className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-black px-2 py-1 rounded-lg text-[10px]"
+                >
+                  ⚡ Auto
+                </button>
+                <button
+                  onClick={handleBuildManualMatch}
+                  disabled={selectedIds.length !== 4}
+                  className={`font-black px-2 py-1 rounded-lg text-[10px] transition ${
+                    selectedIds.length === 4
+                      ? "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  🏸 ({selectedIds.length}/4)
+                </button>
+              </div>
             </div>
 
-            {/* Selected Preview Strip */}
             {selectedIds.length > 0 && (
-              <div className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 flex items-center justify-between text-[11px]">
+              <div className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 flex items-center justify-between text-[10px]">
                 <div className="truncate">
                   <span className="text-sky-400 font-bold">
-                    A: {[selectedIds[0], selectedIds[1]].filter(Boolean).map(id => enrichedPlayers.find(p => p.id === id)?.nickname).join(" & ") || "—"}
+                    A: {[selectedIds[0], selectedIds[1]].filter(Boolean).map(id => enrichedPlayers.find(p => p.id === id)?.nickname).join("&") || "—"}
                   </span>
-                  <span className="text-slate-500 mx-2">vs</span>
+                  <span className="text-slate-500 mx-1.5">vs</span>
                   <span className="text-rose-400 font-bold">
-                    B: {[selectedIds[2], selectedIds[3]].filter(Boolean).map(id => enrichedPlayers.find(p => p.id === id)?.nickname).join(" & ") || "—"}
+                    B: {[selectedIds[2], selectedIds[3]].filter(Boolean).map(id => enrichedPlayers.find(p => p.id === id)?.nickname).join("&") || "—"}
                   </span>
                 </div>
-                <button
-                  onClick={() => setSelectedIds([])}
-                  className="text-slate-400 hover:text-white font-bold ml-2"
-                >
-                  Clear
-                </button>
+                <button onClick={() => setSelectedIds([])} className="text-rose-400 font-bold ml-2">✕</button>
               </div>
             )}
 
-            {/* Search & Sort Headers */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <input
                 type="text"
                 value={poolSearch}
                 onChange={e => setPoolSearch(e.target.value)}
                 placeholder="Search player..."
-                className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-500"
+                className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white focus:outline-none focus:border-amber-500"
               />
-              <div className="flex items-center gap-1 text-[10px] font-bold">
+              <div className="flex items-center gap-1 text-[9px] font-bold shrink-0">
                 {[
                   { id: "wait", label: "Wait" },
                   { id: "games", label: "Games" },
-                  { id: "rating", label: "Skill" }
+                  { id: "rating", label: "Skill" },
+                  { id: "name", label: "Name" }
                 ].map(col => (
                   <button
                     key={col.id}
                     onClick={() => handleSortToggle(col.id)}
-                    className={`px-2 py-1 rounded-lg border ${
+                    className={`px-1.5 py-1 rounded-lg border ${
                       sortBy === col.id
                         ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
                         : "bg-slate-900 border-slate-800 text-slate-400"
                     }`}
                   >
-                    {col.label} {sortBy === col.id ? (sortAsc ? "▲" : "▼") : ""}
+                    {col.label}{sortBy === col.id ? (sortAsc ? "▲" : "▼") : ""}
                   </button>
                 ))}
               </div>
             </div>
           </div>
 
-          <div className="p-4 space-y-5">
-            {/* UPCOMING MATCH QUEUE */}
+          <div className="p-2.5 space-y-3">
             {(session.matchQueue || []).length > 0 && (
-              <section className="space-y-2">
-                <h2 className="text-xs font-black uppercase tracking-wider text-amber-400">
+              <section className="space-y-1.5">
+                <h2 className="text-[10px] font-black uppercase tracking-wider text-amber-400">
                   Queued Matches ({session.matchQueue.length})
                 </h2>
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   {session.matchQueue.map((m, idx) => {
                     const openCourt = (session.courts || []).find(c => !c.currentMatch);
                     return (
-                      <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-3 space-y-2">
+                      <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl p-2 space-y-1.5">
                         <div className="flex items-center justify-between">
-                          <span className="bg-amber-500/20 text-amber-400 border border-amber-500/40 font-black px-2 py-0.5 rounded-lg text-xs">
+                          <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">
                             #{idx + 1}
                           </span>
                           <div className="flex items-center gap-1">
                             <button
                               onClick={() => handleMoveQueue(idx, -1)}
                               disabled={idx === 0}
-                              className="px-2 py-1 bg-slate-800 rounded text-[11px] disabled:opacity-30"
+                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
                             >
                               ▲
                             </button>
                             <button
                               onClick={() => handleMoveQueue(idx, 1)}
                               disabled={idx === session.matchQueue.length - 1}
-                              className="px-2 py-1 bg-slate-800 rounded text-[11px] disabled:opacity-30"
+                              className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] disabled:opacity-30"
                             >
                               ▼
                             </button>
                             {openCourt && (
                               <button
-                                onClick={() => handleDispatchToCourt(openCourt.id, m.id)}
-                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-[11px]"
+                                onClick={() => handleCallMatchToCourt(openCourt.id, m.id)}
+                                className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded text-[9px]"
                               >
-                                ▶ {openCourt.name}
+                                📢 {openCourt.name}
                               </button>
                             )}
                             <button
                               onClick={() => handleDeleteQueuedMatch(m.id)}
-                              className="px-2 py-1 bg-rose-950/60 text-rose-400 rounded-lg text-[11px] font-bold"
+                              className="px-1.5 py-0.5 bg-rose-950/60 text-rose-400 rounded text-[9px] font-bold"
                             >
                               ✕
                             </button>
                           </div>
                         </div>
 
-                        {/* Tappable player chips to swap individual players */}
-                        <div className="grid grid-cols-2 gap-2 text-xs">
-                          <div className="bg-slate-950 p-2 rounded-xl border border-sky-900/40 space-y-1">
-                            <div className="text-[10px] font-bold text-sky-400">TEAM A (Tap to swap)</div>
+                        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-sky-900/40 flex items-center justify-between gap-1">
                             {m.teamA.map((p, sIdx) => (
                               <button
                                 key={p.id}
                                 onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx })}
-                                className="w-full text-left font-bold text-slate-200 hover:text-amber-400 flex items-center justify-between"
+                                className="font-bold text-sky-300 hover:text-amber-400 truncate flex items-center gap-0.5"
                               >
                                 <span className="truncate">{p.nickname}</span>
-                                <span className="text-[10px] text-slate-500">⇄</span>
+                                <span className="text-[9px] text-slate-500">⇄</span>
                               </button>
                             ))}
                           </div>
-                          <div className="bg-slate-950 p-2 rounded-xl border border-rose-900/40 space-y-1">
-                            <div className="text-[10px] font-bold text-rose-400">TEAM B (Tap to swap)</div>
+                          <div className="bg-slate-950 px-2 py-1 rounded-lg border border-rose-900/40 flex items-center justify-between gap-1">
                             {m.teamB.map((p, sIdx) => (
                               <button
                                 key={p.id}
                                 onClick={() => setSwapQueueModal({ matchId: m.id, slotIndex: sIdx + 2 })}
-                                className="w-full text-left font-bold text-slate-200 hover:text-amber-400 flex items-center justify-between"
+                                className="font-bold text-rose-300 hover:text-amber-400 truncate flex items-center gap-0.5"
                               >
                                 <span className="truncate">{p.nickname}</span>
-                                <span className="text-[10px] text-slate-500">⇄</span>
+                                <span className="text-[9px] text-slate-500">⇄</span>
                               </button>
                             ))}
                           </div>
@@ -1138,27 +1583,24 @@ function App() {
               </section>
             )}
 
-            {/* PLAYER POOL LIST */}
-            <section className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="font-black uppercase tracking-wider">
-                  Player Pool ({availCount} Avail · {stoppedCount} Stop/Settled)
-                </span>
-                <span className="text-[11px]">Tap Available to pick</span>
+            <section className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span className="font-black uppercase tracking-wider">Player Pool ({enrichedPlayers.length})</span>
+                <span>Tap Available to pick</span>
               </div>
 
               {sortedPlayers.length === 0 ? (
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-3">
-                  <p className="text-sm text-slate-400">No players in this session yet.</p>
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center space-y-2">
+                  <p className="text-xs text-slate-400">No players in session yet.</p>
                   <button
                     onClick={() => setShowAddPlayerModal(true)}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2 rounded-xl text-xs"
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3 py-1.5 rounded-lg text-[11px]"
                   >
-                    + Add Players from Roster or Walk-In
+                    + Add Players
                   </button>
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-1">
                   {sortedPlayers.map(p => {
                     const selIdx = selectedIds.indexOf(p.id);
                     const isSelected = selIdx !== -1;
@@ -1169,8 +1611,8 @@ function App() {
                     let cardStyle = "bg-slate-900 border-slate-800";
                     if (isSelected) {
                       cardStyle = isTeamA
-                        ? "bg-sky-950/60 border-sky-500 shadow-md shadow-sky-950"
-                        : "bg-rose-950/60 border-rose-500 shadow-md shadow-rose-950";
+                        ? "bg-sky-950/60 border-sky-500"
+                        : "bg-rose-950/60 border-rose-500";
                     } else if (!isAvail) {
                       cardStyle = "bg-slate-900/50 border-slate-800/60 opacity-75";
                     }
@@ -1187,15 +1629,14 @@ function App() {
                       <div
                         key={p.id}
                         onClick={() => isAvail && handleToggleSelectPlayer(p)}
-                        className={`p-3 rounded-2xl border transition flex items-center justify-between gap-2 ${
+                        className={`px-2.5 py-1.5 rounded-xl border transition flex items-center justify-between gap-2 ${
                           isAvail ? "cursor-pointer" : "cursor-default"
                         } ${cardStyle}`}
                       >
-                        {/* Left Info */}
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-sm text-white truncate">{p.nickname}</span>
-                            <span className={`text-[10px] font-black px-1.5 py-0.5 rounded border ${skill.color}`}>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-[11px] text-white truncate">{p.nickname}</span>
+                            <span className={`text-[9px] font-black px-1 py-0.2 rounded border ${skill.color}`}>
                               {skill.short}
                             </span>
                             <button
@@ -1204,14 +1645,13 @@ function App() {
                                 e.stopPropagation();
                                 setEditingPlayerModal(p);
                               }}
-                              className="text-slate-500 hover:text-amber-400 text-xs px-1"
-                              title="Edit player name/rating"
+                              className="text-slate-500 hover:text-amber-400 text-[10px]"
                             >
                               ✎
                             </button>
                           </div>
-                          <div className="flex items-center gap-2.5 text-[11px] text-slate-400 mt-1">
-                            <span>Games: <strong className="text-slate-200">{p.fin.gamesPlayed}</strong> ({p.fin.wins}W-{p.fin.losses}L)</span>
+                          <div className="flex items-center gap-2 text-[10px] text-slate-400">
+                            <span>{p.fin.gamesPlayed}G ({p.fin.wins}W-{p.fin.losses}L)</span>
                             {isAvail && (
                               <>
                                 <span>•</span>
@@ -1221,22 +1661,21 @@ function App() {
                           </div>
                         </div>
 
-                        {/* Right Controls */}
-                        <div className="flex items-center gap-1.5 shrink-0" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                           {isSelected ? (
                             <button
                               onClick={() => handleToggleSelectPlayer(p)}
-                              className={`px-2.5 py-1.5 rounded-xl text-[10px] font-black uppercase text-white ${
+                              className={`px-2 py-1 rounded-lg text-[9px] font-black uppercase text-white ${
                                 isTeamA ? "bg-sky-600" : "bg-rose-600"
                               }`}
                             >
-                              {isTeamA ? `Team A #${selIdx + 1}` : `Team B #${selIdx - 1}`}
+                              {isTeamA ? `A #${selIdx + 1}` : `B #${selIdx - 1}`}
                             </button>
                           ) : (
                             <button
                               onClick={() => isAvail && handleToggleSelectPlayer(p)}
                               disabled={!isAvail}
-                              className={`px-2.5 py-1.5 rounded-xl text-[10px] font-black uppercase border ${
+                              className={`px-2 py-1 rounded-lg text-[9px] font-black uppercase border ${
                                 statusBadgeMap[p.effectiveStatus] || "bg-slate-800 text-slate-400"
                               }`}
                             >
@@ -1244,18 +1683,16 @@ function App() {
                             </button>
                           )}
 
-                          {/* Stop / Play Toggle (only when not currently on court or queued) */}
                           {(p.effectiveStatus === "available" || p.effectiveStatus === "stopped" || p.effectiveStatus === "settled") && (
                             <button
                               onClick={() => handleTogglePlayerStopPlay(p.id)}
-                              className={`px-2 py-1.5 rounded-xl text-[10px] font-bold border ${
+                              className={`px-1.5 py-1 rounded-lg text-[9px] font-bold border ${
                                 p.status === "stopped"
                                   ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-300"
                                   : "bg-slate-800 border-slate-700 text-slate-300"
                               }`}
-                              title={p.status === "stopped" ? "Resume Play" : "Stop Playing"}
                             >
-                              {p.status === "stopped" ? "▶ Play" : "⏹ Stop"}
+                              {p.status === "stopped" ? "▶" : "⏹"}
                             </button>
                           )}
                         </div>
@@ -1270,207 +1707,580 @@ function App() {
       )}
 
       {/* ==================================================================== */}
-      {/* TAB 3: FINANCE & SETTLEMENT (Divided by Court, QM, Per-Game, Shuttle)*/}
+      {/* TAB 3: SESSION LEADERBOARD & STANDINGS                               */}
       {/* ==================================================================== */}
-      {activeTab === "finance" && (
-        <main className="p-4 space-y-4">
-          {/* Top Grand Summary */}
-          <div className="grid grid-cols-3 gap-2.5">
-            <div className="bg-slate-900 border border-slate-800 p-3 rounded-2xl">
-              <div className="text-[10px] font-bold text-slate-400 uppercase">Total Billed</div>
-              <div className="text-lg font-black text-white mt-0.5">₱{sessionFinancialSummary.grandTotal}</div>
+      {activeTab === "leaderboard" && (
+        <main className="p-2.5 space-y-2.5">
+          <div className="flex items-center justify-between bg-slate-900 border border-slate-800 px-3 py-2 rounded-xl">
+            <div>
+              <h2 className="text-xs font-black uppercase tracking-wider text-white">Session Leaderboard</h2>
+              <p className="text-[10px] text-slate-400">Ranked by Win% & Wins · Tap player for match logs</p>
             </div>
-            <div className="bg-slate-900 border border-slate-800 p-3 rounded-2xl">
-              <div className="text-[10px] font-bold text-slate-400 uppercase">Collected</div>
-              <div className="text-lg font-black text-emerald-400 mt-0.5">₱{sessionFinancialSummary.collectedTotal}</div>
-            </div>
-            <div className="bg-slate-900 border border-slate-800 p-3 rounded-2xl">
-              <div className="text-[10px] font-bold text-slate-400 uppercase">Pending</div>
-              <div className="text-lg font-black text-amber-400 mt-0.5">₱{sessionFinancialSummary.pendingTotal}</div>
-            </div>
+            <span className="bg-amber-500/15 border border-amber-500/40 text-amber-400 font-black px-2 py-0.5 rounded-lg text-[10px]">
+              {(session.completedMatches || []).length} Games
+            </span>
           </div>
 
-          {/* Itemized Fee Category Breakdown */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5">
-            <h2 className="text-xs font-black uppercase tracking-wider text-slate-400">
-              Revenue Division (By Fee Type)
-            </h2>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl flex justify-between items-center">
-                <span className="text-slate-400">Court Fee</span>
-                <span className="font-black text-white">₱{sessionFinancialSummary.courtTotal}</span>
-              </div>
-              <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl flex justify-between items-center">
-                <span className="text-slate-400">QM Fee</span>
-                <span className="font-black text-white">₱{sessionFinancialSummary.qmTotal}</span>
-              </div>
-              <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl flex justify-between items-center">
-                <span className="text-slate-400">Per-Game Fee</span>
-                <span className="font-black text-white">₱{sessionFinancialSummary.perGameTotal}</span>
-              </div>
-              <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl flex justify-between items-center">
-                <span className="text-slate-400">Shuttle / Extra</span>
-                <span className="font-black text-amber-400">₱{sessionFinancialSummary.shuttleTotal}</span>
-              </div>
+          {sessionLeaderboard.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center text-xs text-slate-500">
+              No players in this session yet.
             </div>
-          </div>
+          ) : (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+              <table className="w-full text-left text-[11px]">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase bg-slate-900/90">
+                    <th className="py-2 px-2.5 font-black">Rank</th>
+                    <th className="py-2 px-2 font-black">Player</th>
+                    <th className="py-2 px-2 font-black text-center">W-L</th>
+                    <th className="py-2 px-2 font-black text-center">Win%</th>
+                    <th className="py-2 px-2.5 font-black text-right">Streak</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {sessionLeaderboard.map((p, idx) => {
+                    const isExpanded = !!expandedLeaderboardIds[p.id];
+                    const winRateColor =
+                      p.games === 0
+                        ? "text-slate-500 bg-slate-950 border-slate-800"
+                        : p.winPct >= 70
+                        ? "text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
+                        : p.winPct >= 50
+                        ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30"
+                        : p.winPct >= 35
+                        ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
+                        : "text-rose-400 bg-rose-500/10 border-rose-500/30";
 
-          {/* Player-by-Player Settlement Ledger */}
-          <div className="space-y-2">
-            <h2 className="text-xs font-black uppercase tracking-wider text-slate-400">
-              Player Settlement Ledger ({enrichedPlayers.length})
-            </h2>
-            {enrichedPlayers.map(p => {
-              const { courtTotal, qmTotal, perGameTotal, shuttleTotal, totalDue, totalPaid, balance, gamesPlayed } = p.fin;
-              const isSettled = p.isSettled && balance === 0;
+                    const rankColor =
+                      idx === 0 && p.games > 0
+                        ? "text-amber-400"
+                        : idx === 1 && p.games > 0
+                        ? "text-slate-200"
+                        : idx === 2 && p.games > 0
+                        ? "text-amber-600"
+                        : "text-slate-500";
 
-              return (
-                <div key={p.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-sm text-white">{p.nickname}</span>
-                        <span className="text-[11px] text-slate-400">({gamesPlayed} {gamesPlayed === 1 ? "game" : "games"})</span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Total Due: <strong className="text-slate-200">₱{totalDue}</strong>
-                        {totalPaid > 0 && (
-                          <span className="ml-2 text-emerald-400">Paid: ₱{totalPaid} ({p.paymentMethod || "Cash"})</span>
+                    return (
+                      <React.Fragment key={p.id}>
+                        <tr
+                          onClick={() => setExpandedLeaderboardIds(prev => ({ ...prev, [p.id]: !prev[p.id] }))}
+                          className="hover:bg-slate-800/40 cursor-pointer transition"
+                        >
+                          <td className={`py-2 px-2.5 font-black ${rankColor}`}>
+                            #{idx + 1}
+                          </td>
+                          <td className="py-2 px-2 font-bold text-white">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[9px] text-slate-500">{isExpanded ? "▼" : "▶"}</span>
+                              <span className="truncate">{p.nickname}</span>
+                              <span className="text-[9px] text-slate-500 font-normal">({p.games}G)</span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-bold text-slate-200">
+                            {p.wins}-{p.losses}
+                          </td>
+                          <td className="py-2 px-2 text-center">
+                            <span className={`inline-block font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border ${winRateColor}`}>
+                              {p.winPctStr}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-black text-amber-400 text-[10px]">
+                            {p.streak >= 2 ? `🔥${p.streak}` : "—"}
+                          </td>
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-slate-950/80">
+                            <td colSpan={5} className="p-2.5 space-y-1.5">
+                              <div className="text-[9px] font-black uppercase text-slate-400">
+                                {p.nickname}'s Match Log ({p.matches.length})
+                              </div>
+                              {p.matches.length === 0 ? (
+                                <div className="text-[10px] text-slate-500 italic">No matches played yet.</div>
+                              ) : (
+                                <div className="space-y-1">
+                                  {p.matches.map(m => (
+                                    <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 flex items-center justify-between gap-2 text-[10px]">
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className="text-amber-400 font-black">#{m.matchNumber}</span>
+                                        <span className={`px-1.5 py-0.2 rounded font-black uppercase border ${
+                                          m.isWin
+                                            ? "bg-emerald-950 text-emerald-400 border-emerald-800"
+                                            : "bg-rose-950 text-rose-400 border-rose-800"
+                                        }`}>
+                                          {m.isWin ? "W" : "L"}
+                                        </span>
+                                      </div>
+                                      <div className="truncate text-slate-300">
+                                        <span className="text-sky-300 font-bold">{m.myTeam.map(tp => tp.nickname).join("/")}</span>
+                                        <span className="text-slate-600 mx-1">vs</span>
+                                        <span className="text-rose-300">{m.oppTeam.map(tp => tp.nickname).join("/")}</span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
                         )}
-                      </div>
-                    </div>
-
-                    <div>
-                      {balance > 0 ? (
-                        <button
-                          onClick={() => setSettleModalPlayer(p)}
-                          className="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-3 py-1.5 rounded-xl text-xs shadow"
-                        >
-                          Settle ₱{balance}
-                        </button>
-                      ) : isSettled ? (
-                        <div className="flex items-center gap-1.5">
-                          <span className="bg-emerald-950 text-emerald-400 border border-emerald-800 px-2.5 py-1 rounded-xl text-[11px] font-black">
-                            ✓ Settled
-                          </span>
-                          <button
-                            onClick={() => handleUnsettlePlayer(p.id)}
-                            className="text-[10px] text-slate-500 hover:text-amber-400 underline"
-                          >
-                            Undo
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-xs text-slate-500 font-semibold">₱0 Due</span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Mini Divided Breakdown Pills */}
-                  <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-slate-800/80 text-[10px] text-center">
-                    <div className="bg-slate-950 py-1 px-1.5 rounded-lg">
-                      <span className="text-slate-500 block">Court</span>
-                      <span className="font-bold text-slate-300">₱{courtTotal}</span>
-                    </div>
-                    <div className="bg-slate-950 py-1 px-1.5 rounded-lg">
-                      <span className="text-slate-500 block">QM</span>
-                      <span className="font-bold text-slate-300">₱{qmTotal}</span>
-                    </div>
-                    <div className="bg-slate-950 py-1 px-1.5 rounded-lg">
-                      <span className="text-slate-500 block">Game</span>
-                      <span className="font-bold text-slate-300">₱{perGameTotal}</span>
-                    </div>
-                    <div className="bg-slate-950 py-1 px-1.5 rounded-lg">
-                      <span className="text-slate-500 block">Shuttle</span>
-                      <span className="font-bold text-amber-400">₱{shuttleTotal}</span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Completed Match History */}
-          {(session.completedMatches || []).length > 0 && (
-            <div className="space-y-2 pt-2">
-              <h2 className="text-xs font-black uppercase tracking-wider text-slate-400">
-                Completed Matches ({session.completedMatches.length})
-              </h2>
-              {[...session.completedMatches].reverse().map((m, revIdx) => {
-                const matchNum = session.completedMatches.length - revIdx;
-                return (
-                  <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="bg-slate-800 text-amber-400 font-black px-2 py-0.5 rounded">#{matchNum}</span>
-                        <span className="text-slate-400 font-semibold">{m.courtName}</span>
-                        <button
-                          onClick={() => handleFlipCompletedWinner(m.id)}
-                          className="text-[10px] bg-slate-800 hover:bg-slate-700 text-slate-300 px-2 py-0.5 rounded font-bold"
-                          title="Flip W/L winner"
-                        >
-                          Flip W/L ⇄
-                        </button>
-                      </div>
-                      <span className="text-[11px] font-bold text-slate-300">
-                        Base: ₱{m.basePerGameFee || 0} {m.totalShuttle > 0 ? `+ Shuttle: ₱${m.totalShuttle}` : ""}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between pt-1">
-                      <span className={m.winner === "A" ? "text-emerald-400 font-bold" : "text-slate-400"}>
-                        {m.winner === "A" ? "🏆 [W] " : "[L] "}
-                        {m.teamA.map(p => p.nickname).join(" & ")}
-                      </span>
-                      <span className="text-slate-600 font-bold">vs</span>
-                      <span className={m.winner === "B" ? "text-emerald-400 font-bold" : "text-slate-400"}>
-                        {m.teamB.map(p => p.nickname).join(" & ")}
-                        {m.winner === "B" ? " [W] 🏆" : " [L]"}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* TAB 4: SESSION SETUP & SAVED CLUB ROSTER                             */}
+      {/* TAB 4: FINANCE & SETTLEMENT (Court, Club, QM, Game, Shuttle)         */}
+      {/* ==================================================================== */}
+      {activeTab === "finance" && (
+        <main className="p-2.5 space-y-2.5">
+          {/* Compact Grand Summary */}
+          <div className="grid grid-cols-3 gap-1.5">
+            <div className="bg-slate-900 border border-slate-800 px-2.5 py-2 rounded-xl">
+              <div className="text-[9px] font-bold text-slate-400 uppercase">Billed</div>
+              <div className="text-sm font-black text-white">₱{sessionFinancialSummary.grandTotal}</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 px-2.5 py-2 rounded-xl">
+              <div className="text-[9px] font-bold text-slate-400 uppercase">Collected</div>
+              <div className="text-sm font-black text-emerald-400">₱{sessionFinancialSummary.collectedTotal}</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 px-2.5 py-2 rounded-xl">
+              <div className="text-[9px] font-bold text-slate-400 uppercase">Pending</div>
+              <div className="text-sm font-black text-amber-400">₱{sessionFinancialSummary.pendingTotal}</div>
+            </div>
+          </div>
+
+          {/* Configured Revenue Division (Strictly separated; None is omitted) */}
+          {(sessionFinancialSummary.hasCourtFee ||
+            sessionFinancialSummary.hasClubFee ||
+            sessionFinancialSummary.hasQmFee ||
+            sessionFinancialSummary.hasPerGameFee ||
+            sessionFinancialSummary.hasShuttleFee) && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                  Revenue Division
+                </h2>
+                <button
+                  onClick={() => setShowEditSessionModal(true)}
+                  className="text-[10px] font-bold text-amber-400 hover:underline"
+                >
+                  ✎ Edit Fees
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {sessionFinancialSummary.hasCourtFee && (
+                  <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
+                    <div>
+                      <span className="text-slate-300 font-bold block">Court Fee</span>
+                      {sessionFinancialSummary.courtModeNote && (
+                        <span className="text-[9px] text-slate-500 block">{sessionFinancialSummary.courtModeNote}</span>
+                      )}
+                    </div>
+                    <span className="font-black text-white">₱{sessionFinancialSummary.courtTotal}</span>
+                  </div>
+                )}
+                {sessionFinancialSummary.hasClubFee && (
+                  <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
+                    <div>
+                      <span className="text-emerald-300 font-bold block">Club Fee</span>
+                      {sessionFinancialSummary.clubModeNote && (
+                        <span className="text-[9px] text-emerald-400/80 block">{sessionFinancialSummary.clubModeNote}</span>
+                      )}
+                    </div>
+                    <span className="font-black text-emerald-300">₱{sessionFinancialSummary.clubTotal}</span>
+                  </div>
+                )}
+                {sessionFinancialSummary.hasQmFee && (
+                  <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
+                    <div>
+                      <span className="text-sky-300 font-bold block">QM Fee</span>
+                      {sessionFinancialSummary.qmModeNote && (
+                        <span className="text-[9px] text-sky-400/80 block">{sessionFinancialSummary.qmModeNote}</span>
+                      )}
+                    </div>
+                    <span className="font-black text-sky-300">₱{sessionFinancialSummary.qmTotal}</span>
+                  </div>
+                )}
+                {sessionFinancialSummary.hasPerGameFee && (
+                  <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
+                    <div>
+                      <span className="text-slate-300 font-bold block">Per-Game Fee</span>
+                      <span className="text-[9px] text-slate-500 block">
+                        ₱{sessionFinancialSummary.perGameRate} × {sessionFinancialSummary.totalPlayerGames}G
+                      </span>
+                    </div>
+                    <span className="font-black text-white">₱{sessionFinancialSummary.perGameTotal}</span>
+                  </div>
+                )}
+                {sessionFinancialSummary.hasShuttleFee && (
+                  <div className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex justify-between items-center gap-1">
+                    <div>
+                      <span className="text-amber-400 font-bold block">Shuttle / Extra</span>
+                      <span className="text-[9px] text-slate-500 block">Match add-ons</span>
+                    </div>
+                    <span className="font-black text-amber-400">₱{sessionFinancialSummary.shuttleTotal}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Player-by-Player Settlement Ledger */}
+          {(() => {
+            const financeQuery = financeSearch.trim().toLowerCase();
+            const filteredFinancePlayers = financeQuery
+              ? enrichedPlayers.filter(p => (p.nickname || "").toLowerCase().includes(financeQuery))
+              : enrichedPlayers;
+            const selectedUnpaidPlayers = enrichedPlayers.filter(
+              p => selectedFinanceIds.includes(p.id) && p.fin.balance > 0
+            );
+            const selectedTotalBalance = Math.round(
+              selectedUnpaidPlayers.reduce((sum, p) => sum + p.fin.balance, 0) * 100
+            ) / 100;
+            const toggleFinanceSelect = (playerId) => {
+              setSelectedFinanceIds(prev =>
+                prev.includes(playerId) ? prev.filter(id => id !== playerId) : [...prev, playerId]
+              );
+            };
+
+            return (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                Settlement Ledger ({financeQuery ? `${filteredFinancePlayers.length}/${enrichedPlayers.length}` : enrichedPlayers.length})
+              </h2>
+              <span className="text-[10px] text-slate-500">Tap row for game history</span>
+            </div>
+
+            {/* Search player name */}
+            <div className="relative flex items-center">
+              <input
+                type="text"
+                value={financeSearch}
+                onChange={e => setFinanceSearch(e.target.value)}
+                placeholder="Search player name..."
+                className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-3 pr-8 py-1.5 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              />
+              {financeSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFinanceSearch("")}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 text-slate-400 hover:text-white text-xs font-bold"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            {/* Multi-Select Group Payment Bar */}
+            {selectedUnpaidPlayers.length > 0 && (
+              <div className="sticky top-1 z-20 bg-emerald-950/95 backdrop-blur border border-emerald-500/60 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 shadow-lg">
+                <div className="text-[11px] text-emerald-200 min-w-0">
+                  <span className="font-black text-white">{selectedUnpaidPlayers.length} selected</span>
+                  <span className="mx-1 text-emerald-500">·</span>
+                  <span className="font-black text-emerald-300">₱{selectedTotalBalance}</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFinanceIds([])}
+                    className="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-700 text-slate-300 text-[10px] font-bold hover:text-white"
+                  >
+                    Clear ✕
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowGroupSettleModal(true)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black shadow"
+                  >
+                    Pay Together (₱{selectedTotalBalance})
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {filteredFinancePlayers.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 text-center text-[11px] text-slate-500">
+                No players match "{financeSearch.trim()}".
+              </div>
+            ) : filteredFinancePlayers.map(p => {
+              const { courtTotal, clubTotal, qmTotal, perGameTotal, shuttleTotal, totalDue, totalPaid, balance, gamesPlayed, wins, losses, matches } = p.fin;
+              const isSettled = p.isSettled && balance === 0;
+              const isExpanded = !!expandedPlayerIds[p.id];
+              const isSelected = balance > 0 && selectedFinanceIds.includes(p.id);
+
+              const activePills = [];
+              if (sessionFinancialSummary.hasCourtFee) {
+                const cNote =
+                  sessionFinancialSummary.courtFeeMode === "one_time"
+                    ? "1x"
+                    : sessionFinancialSummary.courtFeeMode === "per_game"
+                    ? `${gamesPlayed}G`
+                    : "";
+                activePills.push({
+                  label: cNote ? `Court (${cNote})` : "Court",
+                  val: courtTotal
+                });
+              }
+              if (sessionFinancialSummary.hasClubFee) {
+                const clNote =
+                  sessionFinancialSummary.clubFeeMode === "one_time"
+                    ? "1x"
+                    : sessionFinancialSummary.clubFeeMode === "per_game"
+                    ? `${gamesPlayed}G`
+                    : "";
+                activePills.push({
+                  label: clNote ? `Club (${clNote})` : "Club",
+                  val: clubTotal,
+                  isClub: true
+                });
+              }
+              if (sessionFinancialSummary.hasQmFee) {
+                const qNote =
+                  sessionFinancialSummary.qmFeeMode === "one_time"
+                    ? "1x"
+                    : sessionFinancialSummary.qmFeeMode === "per_game"
+                    ? `${gamesPlayed}G`
+                    : "";
+                activePills.push({
+                  label: qNote ? `QM (${qNote})` : "QM",
+                  val: qmTotal,
+                  isQm: true
+                });
+              }
+              if (sessionFinancialSummary.hasPerGameFee) {
+                activePills.push({
+                  label: `Game (${gamesPlayed}G)`,
+                  val: perGameTotal
+                });
+              }
+              if (sessionFinancialSummary.hasShuttleFee || shuttleTotal > 0) {
+                activePills.push({
+                  label: "Shuttle",
+                  val: shuttleTotal,
+                  highlight: true
+                });
+              }
+
+              return (
+                <div
+                  key={p.id}
+                  className={`bg-slate-900 border rounded-xl overflow-hidden transition ${
+                    isSelected ? "border-emerald-500/70 bg-emerald-950/20" : "border-slate-800"
+                  }`}
+                >
+                  <div
+                    onClick={() => setExpandedPlayerIds(prev => ({ ...prev, [p.id]: !prev[p.id] }))}
+                    className="p-2.5 space-y-1.5 cursor-pointer hover:bg-slate-900/70 transition"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        {balance > 0 && (
+                          <div onClick={e => e.stopPropagation()} className="pt-0.5 shrink-0">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleFinanceSelect(p.id)}
+                              aria-label={`Select ${p.nickname} for group payment`}
+                              className="w-3.5 h-3.5 accent-emerald-500 cursor-pointer"
+                            />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-xs text-white">{p.nickname}</span>
+                          <span className="text-[10px] text-slate-400">
+                            ({gamesPlayed}G · {wins}W-{losses}L)
+                          </span>
+                          <span className="text-[9px] text-slate-500">{isExpanded ? "▲" : "▼"}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Due: <strong className="text-slate-200">₱{totalDue}</strong>
+                          {totalPaid > 0 && (
+                            <span className="ml-1.5 text-emerald-400">Paid: ₱{totalPaid} ({p.paymentMethod || "Cash"})</span>
+                          )}
+                        </div>
+                        </div>
+                      </div>
+
+                      <div onClick={e => e.stopPropagation()}>
+                        {balance > 0 ? (
+                          <button
+                            onClick={() => setSettleModalPlayer(p)}
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-2.5 py-1 rounded-lg text-[10px] shadow"
+                          >
+                            Settle ₱{balance}
+                          </button>
+                        ) : isSettled ? (
+                          <div className="flex items-center gap-1">
+                            <span className="bg-emerald-950 text-emerald-400 border border-emerald-800 px-2 py-0.5 rounded-lg text-[10px] font-black">
+                              ✓ Settled
+                            </span>
+                            <button
+                              onClick={() => handleUnsettlePlayer(p.id)}
+                              className="text-[9px] text-slate-500 hover:text-amber-400 underline"
+                            >
+                              Undo
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-slate-500 font-semibold">₱0 Due</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {activePills.length > 0 && (
+                      <div
+                        style={{ gridTemplateColumns: `repeat(${activePills.length}, minmax(0, 1fr))` }}
+                        className="grid gap-1 pt-1.5 border-t border-slate-800/80 text-[9px] text-center"
+                      >
+                        {activePills.map(pill => (
+                          <div key={pill.label} className="bg-slate-950 py-0.5 px-1 rounded">
+                            <span
+                              className={`block ${
+                                pill.isQm
+                                  ? "text-sky-400"
+                                  : pill.isClub
+                                  ? "text-emerald-400"
+                                  : "text-slate-500"
+                              }`}
+                            >
+                              {pill.label}
+                            </span>
+                            <span
+                              className={`font-bold ${
+                                pill.highlight
+                                  ? "text-amber-400"
+                                  : pill.isQm
+                                  ? "text-sky-300"
+                                  : pill.isClub
+                                  ? "text-emerald-300"
+                                  : "text-slate-300"
+                              }`}
+                            >
+                              ₱{pill.val}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {isExpanded && (
+                    <div className="bg-slate-950/90 border-t border-slate-800 p-2.5 space-y-1.5">
+                      <div className="text-[9px] font-black uppercase tracking-wider text-slate-400">
+                        {p.nickname}'s Game History ({matches.length})
+                      </div>
+
+                      {matches.length === 0 ? (
+                        <p className="text-[10px] text-slate-500 italic">No games played yet.</p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {matches.map(m => (
+                            <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-lg p-2 text-[11px] space-y-1">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="bg-slate-800 text-amber-400 font-black px-1.5 py-0.2 rounded text-[9px]">
+                                    #{m.matchNumber}
+                                  </span>
+                                  <span className="text-slate-400 text-[10px]">{m.courtName}</span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleFlipCompletedWinner(m.id)}
+                                    title="Tap to flip W / L"
+                                    className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase border transition ${
+                                      m.isWin
+                                        ? "bg-emerald-950 text-emerald-400 border-emerald-700"
+                                        : "bg-rose-950 text-rose-400 border-rose-700"
+                                    }`}
+                                  >
+                                    {m.isWin ? "W" : "L"} ⇄
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingHistoryMatch(m)}
+                                  className="bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-bold px-1.5 py-0.2 rounded text-[10px] flex items-center gap-1"
+                                  title="Edit fee setup for all 4 players"
+                                >
+                                  <span>₱{m.matchTotalForPlayer}</span>
+                                  <span className="text-[8px]">✎</span>
+                                </button>
+                              </div>
+
+                              <div className="text-[10px] text-slate-300 flex items-center justify-between">
+                                <span className={m.winner === "A" ? "text-emerald-400 font-semibold" : "text-slate-400"}>
+                                  {m.teamA.map(tp => tp.nickname).join(" & ")}
+                                </span>
+                                <span className="text-slate-600 font-bold mx-1">vs</span>
+                                <span className={m.winner === "B" ? "text-emerald-400 font-semibold" : "text-slate-400"}>
+                                  {m.teamB.map(tp => tp.nickname).join(" & ")}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+            );
+          })()}
+        </main>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 5: SESSION SETUP & SAVED CLUB ROSTER                             */}
       {/* ==================================================================== */}
       {activeTab === "session" && (
-        <main className="p-4 space-y-5">
-          {/* Switch / Create Session */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+        <main className="p-2.5 space-y-3">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2">
             <div className="flex items-center justify-between">
-              <h2 className="text-xs font-black uppercase tracking-wider text-slate-400">Active & Past Sessions</h2>
-              <button
-                onClick={() => setShowNewSessionModal(true)}
-                className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-3 py-1.5 rounded-xl text-xs"
-              >
-                + New Session
-              </button>
+              <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">Active & Past Sessions</h2>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setShowEditSessionModal(true)}
+                  className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-bold px-2.5 py-1 rounded-lg text-[10px]"
+                >
+                  ✎ Edit Session
+                </button>
+                <button
+                  onClick={() => setShowNewSessionModal(true)}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-2.5 py-1 rounded-lg text-[10px]"
+                >
+                  + New Session
+                </button>
+              </div>
             </div>
             <select
               value={activeSessionId}
               onChange={e => setActiveSessionId(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-sm font-bold text-white"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white"
             >
               {Object.values(sessions).map(s => (
                 <option key={s.id} value={s.id}>
-                  {s.name} ({(s.players || []).length} players · {(s.completedMatches || []).length} games)
+                  {s.name} ({(s.players || []).length}P · {(s.completedMatches || []).length}G)
                 </option>
               ))}
             </select>
           </div>
 
-          {/* Live Fee Rules Editor for Current Session */}
           <SessionFeeEditor
             fees={session.fees}
-            onSaveFees={newFees => updateSession({ fees: newFees })}
+            onSaveFees={newFees => handleUpdateSessionSettings(session.name, newFees)}
           />
 
-          {/* Saved Club Roster Manager */}
           <ClubRosterManager
             roster={clubRoster}
             setRoster={setClubRoster}
@@ -1481,27 +2291,28 @@ function App() {
       )}
 
       {/* ==================================================================== */}
-      {/* BOTTOM MOBILE NAVIGATION BAR                                         */}
+      {/* COMPACT 5-TAB MOBILE NAVIGATION BAR                                  */}
       {/* ==================================================================== */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-950/95 backdrop-blur border-t border-slate-800 max-w-lg mx-auto">
-        <div className="grid grid-cols-4 py-1.5">
+        <div className="grid grid-cols-5 py-1">
           {[
             { id: "courts", label: "Courts", icon: "🏟️" },
-            { id: "queue", label: "Pool & Queue", icon: "📋", badge: (session.matchQueue || []).length },
+            { id: "queue", label: "Queue", icon: "📋", badge: (session.matchQueue || []).length },
+            { id: "leaderboard", label: "Ranks", icon: "🏆" },
             { id: "finance", label: "Finance", icon: "💰" },
-            { id: "session", label: "Setup & Roster", icon: "⚙️" }
+            { id: "session", label: "Setup", icon: "⚙️" }
           ].map(tab => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className={`flex flex-col items-center justify-center py-1 relative transition ${
+              className={`flex flex-col items-center justify-center py-0.5 relative transition ${
                 activeTab === tab.id ? "text-amber-400 font-black" : "text-slate-400 hover:text-slate-200 font-semibold"
               }`}
             >
-              <span className="text-base">{tab.icon}</span>
-              <span className="text-[10px] mt-0.5">{tab.label}</span>
+              <span className="text-sm">{tab.icon}</span>
+              <span className="text-[9px] mt-0.5">{tab.label}</span>
               {tab.badge > 0 && (
-                <span className="absolute top-0.5 right-5 bg-amber-500 text-slate-950 text-[9px] font-black px-1.5 rounded-full">
+                <span className="absolute top-0 right-3 bg-amber-500 text-slate-950 text-[8px] font-black px-1 rounded-full">
                   {tab.badge}
                 </span>
               )}
@@ -1538,8 +2349,27 @@ function App() {
         />
       )}
 
+      {showEditSessionModal && (
+        <EditSessionModal
+          session={session}
+          onClose={() => setShowEditSessionModal(false)}
+          onSave={handleUpdateSessionSettings}
+        />
+      )}
+
+      {liveFeeModalCourt && (
+        <MatchFeeModal
+          mode="live"
+          court={liveFeeModalCourt}
+          basePerGameFee={Number(session.fees?.perGameFeeAmount) || 0}
+          onClose={() => setLiveFeeModalCourt(null)}
+          onSaveLive={liveConfig => handleSaveLiveCourtFee(liveFeeModalCourt.id, liveConfig)}
+        />
+      )}
+
       {finishModalCourt && (
-        <FinishMatchModal
+        <MatchFeeModal
+          mode="finish"
           court={finishModalCourt}
           basePerGameFee={Number(session.fees?.perGameFeeAmount) || 0}
           onClose={() => setFinishModalCourt(null)}
@@ -1547,11 +2377,34 @@ function App() {
         />
       )}
 
+      {editingHistoryMatch && (
+        <MatchFeeModal
+          mode="history_edit"
+          court={{
+            id: editingHistoryMatch.id,
+            name: `${editingHistoryMatch.courtName} (#${editingHistoryMatch.matchNumber})`,
+            currentMatch: editingHistoryMatch
+          }}
+          basePerGameFee={Number(editingHistoryMatch.basePerGameFee ?? session.fees?.perGameFeeAmount ?? 0)}
+          onClose={() => setEditingHistoryMatch(null)}
+          onSaveHistory={handleUpdateCompletedMatchFees}
+        />
+      )}
+
       {settleModalPlayer && (
         <SettlePlayerModal
           player={settleModalPlayer}
+          activeSummary={sessionFinancialSummary}
           onClose={() => setSettleModalPlayer(null)}
           onSettle={handleSettlePlayer}
+        />
+      )}
+
+      {showGroupSettleModal && (
+        <GroupSettleModal
+          players={enrichedPlayers.filter(p => selectedFinanceIds.includes(p.id) && p.fin.balance > 0)}
+          onClose={() => setShowGroupSettleModal(false)}
+          onConfirm={handleGroupSettlePlayers}
         />
       )}
 
@@ -1595,19 +2448,222 @@ function App() {
 }
 
 // ============================================================================
-// SUB-COMPONENT: FINISH MATCH MODAL (1-Tap W/L + 3-Mode Shuttlecock Split)
+// SUB-COMPONENT: EDIT SESSION MODAL (Name + Court, Club, Per-Game, & QM Fees)
 // ============================================================================
-function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
+function EditSessionModal({ session, onClose, onSave }) {
+  const fees = session?.fees || {};
+  const [name, setName] = useState(session?.name || "");
+  const [courtFeeMode, setCourtFeeMode] = useState(fees.courtFeeMode || "none");
+  const [courtFeeAmount, setCourtFeeAmount] = useState(fees.courtFeeAmount ?? 0);
+  const [clubFeeMode, setClubFeeMode] = useState(fees.clubFeeMode || "none");
+  const [clubFeeAmount, setClubFeeAmount] = useState(fees.clubFeeAmount ?? 0);
+  const [qmFeeMode, setQmFeeMode] = useState(fees.qmFeeMode || "none");
+  const [qmFeeAmount, setQmFeeAmount] = useState(fees.qmFeeAmount ?? 0);
+  const [perGameFeeAmount, setPerGameFeeAmount] = useState(fees.perGameFeeAmount ?? 0);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    onSave(name, {
+      courtFeeMode,
+      courtFeeAmount: courtFeeMode === "none" ? 0 : Number(courtFeeAmount) || 0,
+      clubFeeMode,
+      clubFeeAmount: clubFeeMode === "none" ? 0 : Number(clubFeeAmount) || 0,
+      qmFeeMode,
+      qmFeeAmount: qmFeeMode === "none" ? 0 : Number(qmFeeAmount) || 0,
+      perGameFeeAmount: Number(perGameFeeAmount) || 0
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-3.5 space-y-2.5 max-h-[92vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <h3 className="font-black text-xs uppercase text-white">✎ Edit Session & Fees</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-2 text-[11px]">
+          <div>
+            <label className="block text-slate-400 font-bold mb-0.5">Session Name</label>
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={e => setName(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white font-bold"
+            />
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+            <label className="block font-black text-slate-300">A. Court Fee</label>
+            <div className="grid grid-cols-3 gap-1">
+              {[
+                { id: "none", label: "None (₱0)" },
+                { id: "one_time", label: "One-Time" },
+                { id: "per_game", label: "Per Game" }
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setCourtFeeMode(opt.id);
+                    if (opt.id === "none") setCourtFeeAmount(0);
+                  }}
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
+                    courtFeeMode === opt.id ? "bg-amber-500 text-slate-950 border-amber-500" : "bg-slate-900 border-slate-800 text-slate-400"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {courtFeeMode !== "none" && (
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={courtFeeAmount}
+                onChange={e => setCourtFeeAmount(e.target.value)}
+                placeholder="Amount (₱)"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
+              />
+            )}
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+            <label className="block font-black text-emerald-300">B. Club Fee</label>
+            <div className="grid grid-cols-3 gap-1">
+              {[
+                { id: "none", label: "None (₱0)" },
+                { id: "one_time", label: "One-Time" },
+                { id: "per_game", label: "Per Game" }
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setClubFeeMode(opt.id);
+                    if (opt.id === "none") setClubFeeAmount(0);
+                  }}
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
+                    clubFeeMode === opt.id ? "bg-emerald-500 text-slate-950 border-emerald-500" : "bg-slate-900 border-slate-800 text-slate-400"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {clubFeeMode !== "none" && (
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={clubFeeAmount}
+                onChange={e => setClubFeeAmount(e.target.value)}
+                placeholder="Club Fee Amount (₱)"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
+              />
+            )}
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1">
+            <label className="block font-black text-slate-300">C. Default Per-Game Fee (₱ / Player)</label>
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={perGameFeeAmount}
+              onChange={e => setPerGameFeeAmount(e.target.value)}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
+            />
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+            <label className="block font-black text-sky-300">D. QM Fee (Tracked Separately)</label>
+            <div className="grid grid-cols-3 gap-1">
+              {[
+                { id: "none", label: "None (₱0)" },
+                { id: "one_time", label: "One-Time" },
+                { id: "per_game", label: "Per Game" }
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setQmFeeMode(opt.id);
+                    if (opt.id === "none") setQmFeeAmount(0);
+                  }}
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
+                    qmFeeMode === opt.id ? "bg-sky-500 text-slate-950 border-sky-500" : "bg-slate-900 border-slate-800 text-slate-400"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {qmFeeMode !== "none" && (
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={qmFeeAmount}
+                onChange={e => setQmFeeAmount(e.target.value)}
+                placeholder="QM Fee Amount (₱)"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
+              />
+            )}
+          </div>
+
+          <div className="flex gap-1.5 pt-1">
+            <button type="button" onClick={onClose} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold">
+              Cancel
+            </button>
+            <button type="submit" className="w-2/3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black">
+              ✓ Save & Recalculate
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// SUB-COMPONENT: UNIFIED LIVE, FINISH, & HISTORY-EDIT MATCH FEE MODAL
+// ============================================================================
+function MatchFeeModal({ mode = "finish", court, basePerGameFee, onClose, onSaveLive, onComplete, onSaveHistory }) {
   const m = court.currentMatch;
   const allPlayers = [...m.teamA, ...m.teamB];
 
-  const [winner, setWinner] = useState("A"); // "A" | "B"
-  const [splitMode, setSplitMode] = useState("equal"); // "equal" | "select" | "custom"
-  const [totalShuttle, setTotalShuttle] = useState("");
-  const [selectedPayerIds, setSelectedPayerIds] = useState(() => allPlayers.map(p => p.id));
+  const savedCfg = useMemo(() => {
+    if (m.liveShuttleConfig) return m.liveShuttleConfig;
+    if (m.feeConfig) return m.feeConfig;
+    if (m.shuttleShares) {
+      const customMap = {};
+      allPlayers.forEach(p => {
+        customMap[p.id] = m.shuttleShares[p.id] ?? 0;
+      });
+      return {
+        splitMode: "custom",
+        inputAmount: "",
+        selectedPayerIds: allPlayers.map(p => p.id),
+        customAmounts: customMap
+      };
+    }
+    return {};
+  }, [m]);
+
+  const [winner, setWinner] = useState(m.winner || "A");
+  const [splitMode, setSplitMode] = useState(savedCfg.splitMode || "per_player");
+  const [inputAmount, setInputAmount] = useState(savedCfg.inputAmount ?? "");
+  const [selectedPayerIds, setSelectedPayerIds] = useState(
+    () => savedCfg.selectedPayerIds || allPlayers.map(p => p.id)
+  );
   const [customAmounts, setCustomAmounts] = useState(() => {
     const map = {};
-    allPlayers.forEach(p => { map[p.id] = ""; });
+    allPlayers.forEach(p => {
+      map[p.id] = savedCfg.customAmounts?.[p.id] ?? "";
+    });
     return map;
   });
 
@@ -1617,17 +2673,19 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
     );
   };
 
-  // Compute live per-player shuttlecock share
   const computedShares = useMemo(() => {
     const shares = {};
     allPlayers.forEach(p => { shares[p.id] = 0; });
 
-    if (splitMode === "equal") {
-      const total = Math.max(0, Number(totalShuttle) || 0);
+    if (splitMode === "per_player") {
+      const perPlayer = Math.max(0, Number(inputAmount) || 0);
+      allPlayers.forEach(p => { shares[p.id] = perPlayer; });
+    } else if (splitMode === "equal") {
+      const total = Math.max(0, Number(inputAmount) || 0);
       const each = Math.round((total / 4) * 100) / 100;
       allPlayers.forEach(p => { shares[p.id] = each; });
     } else if (splitMode === "select") {
-      const total = Math.max(0, Number(totalShuttle) || 0);
+      const total = Math.max(0, Number(inputAmount) || 0);
       const count = selectedPayerIds.length;
       const each = count > 0 ? Math.round((total / count) * 100) / 100 : 0;
       selectedPayerIds.forEach(id => { shares[id] = each; });
@@ -1637,137 +2695,163 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
       });
     }
     return shares;
-  }, [splitMode, totalShuttle, selectedPayerIds, customAmounts, allPlayers]);
+  }, [splitMode, inputAmount, selectedPayerIds, customAmounts, allPlayers]);
 
   const totalExtra = Object.values(computedShares).reduce((s, v) => s + v, 0);
 
+  const handleAction = () => {
+    const currentFeeConfig = {
+      splitMode,
+      inputAmount,
+      selectedPayerIds,
+      customAmounts,
+      computedShares
+    };
+    if (mode === "live") {
+      onSaveLive(currentFeeConfig);
+    } else if (mode === "history_edit") {
+      onSaveHistory({
+        matchId: m.id,
+        shuttleShares: computedShares,
+        feeConfig: currentFeeConfig
+      });
+    } else {
+      onComplete({
+        courtId: court.id,
+        winner,
+        shuttleShares: computedShares,
+        feeConfig: currentFeeConfig
+      });
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-md p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-3.5 space-y-3 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-base text-white">🏁 Finish Match · {court.name}</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">
+            {mode === "live"
+              ? `🏸 Live Fee · ${court.name}`
+              : mode === "history_edit"
+              ? `✎ Edit Fee · ${court.name}`
+              : `🏁 Finish · ${court.name}`}
+          </h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5 text-xs">✕</button>
         </div>
 
-        {/* 1-Tap W/L Winner Selector */}
-        <div className="space-y-1.5">
-          <label className="text-[11px] font-black uppercase tracking-wider text-slate-400">
-            Tap Winning Team
-          </label>
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => setWinner("A")}
-              className={`p-3 rounded-2xl border text-left transition ${
-                winner === "A"
-                  ? "bg-emerald-950/70 border-emerald-500 ring-1 ring-emerald-500"
-                  : "bg-slate-950 border-slate-800 opacity-75"
-              }`}
-            >
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-[10px] font-black text-sky-400 uppercase">Team A</span>
-                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                  winner === "A" ? "bg-emerald-500 text-slate-950" : "bg-slate-800 text-slate-400"
-                }`}>
-                  {winner === "A" ? "🏆 WIN" : "LOSS"}
-                </span>
-              </div>
-              <div className="text-xs font-bold text-white truncate">{m.teamA.map(p => p.nickname).join(" & ")}</div>
-            </button>
+        {mode === "finish" && (
+          <div className="space-y-1">
+            <label className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+              Select Winning Team
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setWinner("A")}
+                className={`p-2 rounded-xl border text-left transition ${
+                  winner === "A"
+                    ? "bg-emerald-950/70 border-emerald-500 ring-1 ring-emerald-500"
+                    : "bg-slate-950 border-slate-800 opacity-75"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-0.5">
+                  <span className="text-[9px] font-black text-sky-400 uppercase">Team A</span>
+                  <span className={`text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                    winner === "A" ? "bg-emerald-500 text-slate-950" : "bg-slate-800 text-slate-400"
+                  }`}>
+                    {winner === "A" ? "🏆 WIN" : "LOSS"}
+                  </span>
+                </div>
+                <div className="text-[11px] font-bold text-white truncate">{m.teamA.map(p => p.nickname).join(" & ")}</div>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setWinner("B")}
-              className={`p-3 rounded-2xl border text-left transition ${
-                winner === "B"
-                  ? "bg-emerald-950/70 border-emerald-500 ring-1 ring-emerald-500"
-                  : "bg-slate-950 border-slate-800 opacity-75"
-              }`}
-            >
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-[10px] font-black text-rose-400 uppercase">Team B</span>
-                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                  winner === "B" ? "bg-emerald-500 text-slate-950" : "bg-slate-800 text-slate-400"
-                }`}>
-                  {winner === "B" ? "🏆 WIN" : "LOSS"}
-                </span>
-              </div>
-              <div className="text-xs font-bold text-white truncate">{m.teamB.map(p => p.nickname).join(" & ")}</div>
-            </button>
+              <button
+                type="button"
+                onClick={() => setWinner("B")}
+                className={`p-2 rounded-xl border text-left transition ${
+                  winner === "B"
+                    ? "bg-emerald-950/70 border-emerald-500 ring-1 ring-emerald-500"
+                    : "bg-slate-950 border-slate-800 opacity-75"
+                }`}
+              >
+                <div className="flex items-center justify-between mb-0.5">
+                  <span className="text-[9px] font-black text-rose-400 uppercase">Team B</span>
+                  <span className={`text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                    winner === "B" ? "bg-emerald-500 text-slate-950" : "bg-slate-800 text-slate-400"
+                  }`}>
+                    {winner === "B" ? "🏆 WIN" : "LOSS"}
+                  </span>
+                </div>
+                <div className="text-[11px] font-bold text-white truncate">{m.teamB.map(p => p.nickname).join(" & ")}</div>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
-        {/* 3-Mode Extra / Shuttlecock Fee Split */}
-        <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 space-y-3">
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-black text-amber-400">🏸 Extra / Shuttlecock Fee</span>
-            <span className="text-[11px] text-slate-400">Base: ₱{basePerGameFee}/player</span>
+            <span className="text-[11px] font-black text-amber-400">🏸 Match / Shuttle Fee</span>
+            {basePerGameFee > 0 && (
+              <span className="text-[10px] text-slate-400">Base: ₱{basePerGameFee}/player</span>
+            )}
           </div>
 
-          {/* Mode Tabs */}
-          <div className="grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800 text-[11px] font-bold">
+          <div className="grid grid-cols-4 gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[9px] font-bold">
+            <button
+              type="button"
+              onClick={() => setSplitMode("per_player")}
+              className={`py-1 rounded-md transition ${splitMode === "per_player" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+            >
+              Per Player
+            </button>
             <button
               type="button"
               onClick={() => setSplitMode("equal")}
-              className={`py-1.5 rounded-lg transition ${splitMode === "equal" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+              className={`py-1 rounded-md transition ${splitMode === "equal" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
             >
-              Equal (÷4)
+              Share (÷4)
             </button>
             <button
               type="button"
               onClick={() => setSplitMode("select")}
-              className={`py-1.5 rounded-lg transition ${splitMode === "select" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+              className={`py-1 rounded-md transition ${splitMode === "select" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
             >
-              Select Payers
+              Select
             </button>
             <button
               type="button"
               onClick={() => setSplitMode("custom")}
-              className={`py-1.5 rounded-lg transition ${splitMode === "custom" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+              className={`py-1 rounded-md transition ${splitMode === "custom" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
             >
               Custom ₱
             </button>
           </div>
 
-          {/* Total Shuttle Input for Mode 1 & Mode 2 */}
-          {(splitMode === "equal" || splitMode === "select") && (
-            <div className="space-y-2">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-slate-400">Total Cost (₱):</span>
-                <input
-                  type="number"
-                  min="0"
-                  step="5"
-                  value={totalShuttle}
-                  onChange={e => setTotalShuttle(e.target.value)}
-                  placeholder="0"
-                  className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-sm font-bold text-white"
-                />
-              </div>
-              <div className="flex gap-1.5">
-                {[0, 20, 40, 60, 80].map(preset => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setTotalShuttle(preset === 0 ? "" : String(preset))}
-                    className="flex-1 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-lg text-[11px] font-bold text-slate-300"
-                  >
-                    {preset === 0 ? "None" : `₱${preset}`}
-                  </button>
-                ))}
-              </div>
+          {(splitMode === "per_player" || splitMode === "equal" || splitMode === "select") && (
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-bold text-slate-400">
+                {splitMode === "per_player" ? "Per Player (₱):" : "Total Cost (₱):"}
+              </span>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={inputAmount}
+                onChange={e => setInputAmount(e.target.value)}
+                placeholder="0"
+                className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-bold text-white"
+              />
             </div>
           )}
 
-          {/* Player Breakdown Rows */}
-          <div className="space-y-1.5 pt-1">
+          <div className="space-y-1">
             {allPlayers.map(p => {
               const checked = selectedPayerIds.includes(p.id);
               return (
                 <div
                   key={p.id}
                   onClick={() => splitMode === "select" && togglePayer(p.id)}
-                  className={`flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${
+                  className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-[11px] ${
                     splitMode === "select" ? "cursor-pointer" : ""
                   } ${
                     splitMode === "select" && !checked
@@ -1775,13 +2859,13 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
                       : "bg-slate-900 border-slate-800 text-slate-200"
                   }`}
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     {splitMode === "select" && (
                       <input
                         type="checkbox"
                         checked={checked}
                         onChange={() => {}}
-                        className="accent-amber-500 w-4 h-4"
+                        className="accent-amber-500 w-3.5 h-3.5"
                       />
                     )}
                     <span className="font-bold">{p.nickname}</span>
@@ -1793,11 +2877,11 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
                       <input
                         type="number"
                         min="0"
-                        step="5"
+                        step="1"
                         value={customAmounts[p.id]}
                         onChange={e => setCustomAmounts(prev => ({ ...prev, [p.id]: e.target.value }))}
                         placeholder="0"
-                        className="w-20 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-right font-bold text-white"
+                        className="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-right font-bold text-white"
                       />
                     </div>
                   ) : (
@@ -1811,26 +2895,30 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
           </div>
 
           {totalExtra > 0 && (
-            <div className="text-right text-[11px] font-bold text-emerald-400">
-              Total Shuttle Billed: ₱{totalExtra.toFixed(2)}
+            <div className="text-right text-[10px] font-bold text-emerald-400">
+              Total Extra: ₱{totalExtra.toFixed(2)}
             </div>
           )}
         </div>
 
-        <div className="flex gap-2 pt-1">
+        <div className="flex gap-1.5">
           <button
             type="button"
             onClick={onClose}
-            className="w-1/3 py-3 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
+            className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]"
           >
             Cancel
           </button>
           <button
             type="button"
-            onClick={() => onComplete({ courtId: court.id, winner, shuttleShares: computedShares })}
-            className="w-2/3 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider shadow"
+            onClick={handleAction}
+            className="w-2/3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px] uppercase tracking-wider shadow"
           >
-            ✓ Complete & Save
+            {mode === "live"
+              ? "✓ Save Fee"
+              : mode === "history_edit"
+              ? "✓ Update All 4"
+              : "✓ Complete & Save"}
           </button>
         </div>
       </div>
@@ -1839,10 +2927,10 @@ function FinishMatchModal({ court, basePerGameFee, onClose, onComplete }) {
 }
 
 // ============================================================================
-// SUB-COMPONENT: ADD PLAYER MODAL (Saved Roster, Quick Walk-In, & Bulk Paste)
+// SUB-COMPONENT: ADD PLAYER MODAL (Compact)
 // ============================================================================
 function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
-  const [mode, setMode] = useState("roster"); // "roster" | "single" | "bulk"
+  const [mode, setMode] = useState("roster");
   const [selectedRosterIds, setSelectedRosterIds] = useState([]);
   const [nick, setNick] = useState("");
   const [rating, setRating] = useState("Intermediate");
@@ -1873,43 +2961,43 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-md p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-3.5 space-y-3 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-base text-white">+ Add Players to Queue</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">+ Add Players</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs font-bold">
+        <div className="grid grid-cols-3 gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
           <button
             type="button"
             onClick={() => setMode("roster")}
-            className={`py-1.5 rounded-lg ${mode === "roster" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+            className={`py-1 rounded-md ${mode === "roster" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
           >
             Saved Roster
           </button>
           <button
             type="button"
             onClick={() => setMode("single")}
-            className={`py-1.5 rounded-lg ${mode === "single" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+            className={`py-1 rounded-md ${mode === "single" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
           >
-            Quick Walk-In
+            Walk-In
           </button>
           <button
             type="button"
             onClick={() => setMode("bulk")}
-            className={`py-1.5 rounded-lg ${mode === "bulk" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
+            className={`py-1 rounded-md ${mode === "bulk" ? "bg-amber-500 text-slate-950" : "text-slate-400"}`}
           >
             Bulk Paste
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-3">
           {mode === "roster" && (
-            <div className="space-y-2 max-h-60 overflow-y-auto">
+            <div className="space-y-1 max-h-56 overflow-y-auto">
               {availableRoster.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center py-6">
-                  All saved regulars are already in this session! Use Quick Walk-In or Bulk Paste.
+                <p className="text-[11px] text-slate-500 text-center py-4">
+                  All saved regulars are already in this session.
                 </p>
               ) : (
                 availableRoster.map(r => {
@@ -1919,12 +3007,12 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
                     <div
                       key={r.id}
                       onClick={() => toggleRoster(r.id)}
-                      className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer text-xs ${
+                      className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between cursor-pointer text-[11px] ${
                         active ? "bg-emerald-950/60 border-emerald-500 text-white" : "bg-slate-950 border-slate-800 text-slate-300"
                       }`}
                     >
                       <span className="font-bold">{r.nickname}</span>
-                      <span className={`text-[10px] font-black px-2 py-0.5 rounded border ${sk.color}`}>{sk.short}</span>
+                      <span className={`text-[9px] font-black px-1.5 py-0.2 rounded border ${sk.color}`}>{sk.short}</span>
                     </div>
                   );
                 })
@@ -1933,7 +3021,7 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
           )}
 
           {mode === "single" && (
-            <div className="space-y-3 text-xs">
+            <div className="space-y-2 text-[11px]">
               <div>
                 <label className="block text-slate-400 font-bold mb-1">Nickname</label>
                 <input
@@ -1943,7 +3031,7 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
                   value={nick}
                   onChange={e => setNick(e.target.value)}
                   placeholder="e.g. Carlo"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-sm text-white"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
                 />
               </div>
               <div>
@@ -1951,7 +3039,7 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
                 <select
                   value={rating}
                   onChange={e => setRating(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-sm text-white"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
                 >
                   {window.SKILL_TIERS.map(t => (
                     <option key={t.id} value={t.id}>{t.id}</option>
@@ -1962,23 +3050,23 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
           )}
 
           {mode === "bulk" && (
-            <div className="space-y-2 text-xs">
-              <label className="block text-slate-400 font-bold">Paste Names (Comma or New Line separated)</label>
+            <div className="space-y-1.5 text-[11px]">
+              <label className="block text-slate-400 font-bold">Paste Names (Comma or New Line)</label>
               <textarea
                 rows="4"
                 value={bulkText}
                 onChange={e => setBulkText(e.target.value)}
                 placeholder={"Juan\nMaria\nPedro, Ana"}
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-sm text-white"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-xs text-white"
               />
             </div>
           )}
 
-          <div className="flex gap-2">
-            <button type="button" onClick={onClose} className="w-1/3 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs">
+          <div className="flex gap-1.5">
+            <button type="button" onClick={onClose} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]">
               Cancel
             </button>
-            <button type="submit" className="w-2/3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs">
+            <button type="submit" className="w-2/3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px]">
               Add to Session
             </button>
           </div>
@@ -1989,7 +3077,7 @@ function AddPlayerModal({ roster, existingNicks, onClose, onAdd }) {
 }
 
 // ============================================================================
-// SUB-COMPONENT: NEW SESSION MODAL (Flexible Court, QM, & Per-Game Fees)
+// SUB-COMPONENT: NEW SESSION MODAL (Includes Court, Club, Per-Game, & QM Fees)
 // ============================================================================
 function NewSessionModal({ onClose, onCreate }) {
   const [name, setName] = useState("");
@@ -1997,6 +3085,9 @@ function NewSessionModal({ onClose, onCreate }) {
 
   const [courtFeeMode, setCourtFeeMode] = useState("one_time");
   const [courtFeeAmount, setCourtFeeAmount] = useState(30);
+
+  const [clubFeeMode, setClubFeeMode] = useState("none");
+  const [clubFeeAmount, setClubFeeAmount] = useState(0);
 
   const [qmFeeMode, setQmFeeMode] = useState("none");
   const [qmFeeAmount, setQmFeeAmount] = useState(0);
@@ -2008,6 +3099,8 @@ function NewSessionModal({ onClose, onCreate }) {
     onCreate(name.trim() || `Session ${new Date().toLocaleDateString()}`, courts, {
       courtFeeMode,
       courtFeeAmount,
+      clubFeeMode,
+      clubFeeAmount,
       qmFeeMode,
       qmFeeAmount,
       perGameFeeAmount
@@ -2015,42 +3108,41 @@ function NewSessionModal({ onClose, onCreate }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-md p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-3.5 space-y-2.5 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-base text-white">Create New Session</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">Create New Session</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
+        <form onSubmit={handleSubmit} className="space-y-2 text-[11px]">
           <div className="grid grid-cols-3 gap-2">
             <div className="col-span-2">
-              <label className="block text-slate-400 font-bold mb-1">Session Name</label>
+              <label className="block text-slate-400 font-bold mb-0.5">Session Name</label>
               <input
                 type="text"
                 value={name}
                 onChange={e => setName(e.target.value)}
                 placeholder="e.g. Friday Smash"
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white"
               />
             </div>
             <div>
-              <label className="block text-slate-400 font-bold mb-1">Courts</label>
+              <label className="block text-slate-400 font-bold mb-0.5">Courts</label>
               <input
                 type="number"
                 min="1"
                 max="12"
                 value={courts}
                 onChange={e => setCourts(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white"
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white"
               />
             </div>
           </div>
 
-          {/* Option A: Court Fee */}
-          <div className="bg-slate-950 border border-slate-800 p-3 rounded-2xl space-y-2">
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
             <label className="block font-black text-slate-300">A. Court Fee</label>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-3 gap-1">
               {[
                 { id: "none", label: "None (₱0)" },
                 { id: "one_time", label: "One-Time" },
@@ -2063,7 +3155,7 @@ function NewSessionModal({ onClose, onCreate }) {
                     setCourtFeeMode(opt.id);
                     if (opt.id === "none") setCourtFeeAmount(0);
                   }}
-                  className={`py-1.5 rounded-lg font-bold border ${
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
                     courtFeeMode === opt.id ? "bg-amber-500 text-slate-950 border-amber-500" : "bg-slate-900 border-slate-800 text-slate-400"
                   }`}
                 >
@@ -2075,34 +3167,67 @@ function NewSessionModal({ onClose, onCreate }) {
               <input
                 type="number"
                 min="0"
-                step="5"
+                step="1"
                 value={courtFeeAmount}
                 onChange={e => setCourtFeeAmount(e.target.value)}
                 placeholder="Amount (₱)"
-                className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white font-bold"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
               />
             )}
           </div>
 
-          {/* Option B: Per-Game Fee */}
-          <div className="bg-slate-950 border border-slate-800 p-3 rounded-2xl space-y-2">
-            <label className="block font-black text-slate-300">B. Default Per-Game Fee (₱ / Player)</label>
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+            <label className="block font-black text-emerald-300">B. Club Fee</label>
+            <div className="grid grid-cols-3 gap-1">
+              {[
+                { id: "none", label: "None (₱0)" },
+                { id: "one_time", label: "One-Time" },
+                { id: "per_game", label: "Per Game" }
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setClubFeeMode(opt.id);
+                    if (opt.id === "none") setClubFeeAmount(0);
+                  }}
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
+                    clubFeeMode === opt.id ? "bg-emerald-500 text-slate-950 border-emerald-500" : "bg-slate-900 border-slate-800 text-slate-400"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {clubFeeMode !== "none" && (
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={clubFeeAmount}
+                onChange={e => setClubFeeAmount(e.target.value)}
+                placeholder="Club Fee Amount (₱)"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
+              />
+            )}
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1">
+            <label className="block font-black text-slate-300">C. Default Per-Game Fee (₱ / Player)</label>
             <input
               type="number"
               min="0"
-              step="5"
+              step="1"
               value={perGameFeeAmount}
               onChange={e => setPerGameFeeAmount(e.target.value)}
               placeholder="0 (if charging only per match)"
-              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white font-bold"
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
             />
-            <p className="text-[10px] text-slate-500">Set to 0 if you only add shuttlecock fees on the Finish Match screen.</p>
           </div>
 
-          {/* Option C: QM Fee */}
-          <div className="bg-slate-950 border border-slate-800 p-3 rounded-2xl space-y-2">
-            <label className="block font-black text-slate-300">C. QM Fee (Optional)</label>
-            <div className="grid grid-cols-3 gap-1.5">
+          <div className="bg-slate-950 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+            <label className="block font-black text-sky-300">D. QM Fee (Tracked Separately)</label>
+            <div className="grid grid-cols-3 gap-1">
               {[
                 { id: "none", label: "None (₱0)" },
                 { id: "one_time", label: "One-Time" },
@@ -2115,8 +3240,8 @@ function NewSessionModal({ onClose, onCreate }) {
                     setQmFeeMode(opt.id);
                     if (opt.id === "none") setQmFeeAmount(0);
                   }}
-                  className={`py-1.5 rounded-lg font-bold border ${
-                    qmFeeMode === opt.id ? "bg-amber-500 text-slate-950 border-amber-500" : "bg-slate-900 border-slate-800 text-slate-400"
+                  className={`py-1 rounded-md font-bold border text-[10px] ${
+                    qmFeeMode === opt.id ? "bg-sky-500 text-slate-950 border-sky-500" : "bg-slate-900 border-slate-800 text-slate-400"
                   }`}
                 >
                   {opt.label}
@@ -2127,20 +3252,20 @@ function NewSessionModal({ onClose, onCreate }) {
               <input
                 type="number"
                 min="0"
-                step="5"
+                step="1"
                 value={qmFeeAmount}
                 onChange={e => setQmFeeAmount(e.target.value)}
                 placeholder="QM Fee Amount (₱)"
-                className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white font-bold"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-white font-bold"
               />
             )}
           </div>
 
-          <div className="flex gap-2 pt-2">
-            <button type="button" onClick={onClose} className="w-1/3 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold">
+          <div className="flex gap-1.5 pt-1">
+            <button type="button" onClick={onClose} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold">
               Cancel
             </button>
-            <button type="submit" className="w-2/3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black">
+            <button type="submit" className="w-2/3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black">
               Start Session
             </button>
           </div>
@@ -2151,53 +3276,100 @@ function NewSessionModal({ onClose, onCreate }) {
 }
 
 // ============================================================================
-// SUB-COMPONENT: SETTLE PLAYER MODAL
+// SUB-COMPONENT: SETTLE PLAYER MODAL (Court, Club, QM, Game, Shuttle Notes)
 // ============================================================================
-function SettlePlayerModal({ player, onClose, onSettle }) {
-  const { balance, courtTotal, qmTotal, perGameTotal, shuttleTotal } = player.fin;
+function SettlePlayerModal({ player, activeSummary, onClose, onSettle }) {
+  const { balance, courtTotal, clubTotal, qmTotal, perGameTotal, shuttleTotal, gamesPlayed } = player.fin;
   const [amount, setAmount] = useState(String(balance));
   const [method, setMethod] = useState("Cash");
   const [markStopped, setMarkStopped] = useState(true);
 
+  const courtNote =
+    activeSummary.courtFeeMode === "one_time"
+      ? `(One-Time · ₱${activeSummary.courtRate})`
+      : activeSummary.courtFeeMode === "per_game"
+      ? `(${gamesPlayed}G × ₱${activeSummary.courtRate})`
+      : "";
+
+  const clubNote =
+    activeSummary.clubFeeMode === "one_time"
+      ? `(One-Time · ₱${activeSummary.clubRate})`
+      : activeSummary.clubFeeMode === "per_game"
+      ? `(${gamesPlayed}G × ₱${activeSummary.clubRate})`
+      : "";
+
+  const qmNote =
+    activeSummary.qmFeeMode === "one_time"
+      ? `(One-Time · ₱${activeSummary.qmRate})`
+      : activeSummary.qmFeeMode === "per_game"
+      ? `(${gamesPlayed}G × ₱${activeSummary.qmRate})`
+      : "";
+
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-5 space-y-4">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-3.5 space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-base text-white">Settle Dues · {player.nickname}</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">Settle · {player.nickname}</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
         </div>
 
-        <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-1.5 text-xs">
-          <div className="flex justify-between text-slate-400"><span>Court Fee:</span><span>₱{courtTotal}</span></div>
-          <div className="flex justify-between text-slate-400"><span>QM Fee:</span><span>₱{qmTotal}</span></div>
-          <div className="flex justify-between text-slate-400"><span>Per-Game Fee:</span><span>₱{perGameTotal}</span></div>
-          <div className="flex justify-between text-amber-400"><span>Shuttle / Extra:</span><span>₱{shuttleTotal}</span></div>
-          <div className="flex justify-between font-black text-sm text-white pt-1.5 border-t border-slate-800">
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1 text-[11px]">
+          {activeSummary.hasCourtFee && (
+            <div className="flex justify-between text-slate-400">
+              <span>Court Fee <span className="text-[9px] text-slate-500">{courtNote}</span>:</span>
+              <span>₱{courtTotal}</span>
+            </div>
+          )}
+          {activeSummary.hasClubFee && (
+            <div className="flex justify-between text-emerald-300">
+              <span>Club Fee <span className="text-[9px] text-emerald-400/80">{clubNote}</span>:</span>
+              <span>₱{clubTotal}</span>
+            </div>
+          )}
+          {activeSummary.hasQmFee && (
+            <div className="flex justify-between text-sky-300">
+              <span>QM Fee <span className="text-[9px] text-sky-400/80">{qmNote}</span>:</span>
+              <span>₱{qmTotal}</span>
+            </div>
+          )}
+          {activeSummary.hasPerGameFee && (
+            <div className="flex justify-between text-slate-400">
+              <span>Per-Game Fee <span className="text-[9px] text-slate-500">({gamesPlayed}G × ₱{activeSummary.perGameRate})</span>:</span>
+              <span>₱{perGameTotal}</span>
+            </div>
+          )}
+          {(activeSummary.hasShuttleFee || shuttleTotal > 0) && (
+            <div className="flex justify-between text-amber-400">
+              <span>Shuttle / Extra:</span>
+              <span>₱{shuttleTotal}</span>
+            </div>
+          )}
+          <div className="flex justify-between font-black text-xs text-white pt-1 border-t border-slate-800">
             <span>Remaining Balance:</span>
             <span className="text-emerald-400">₱{balance}</span>
           </div>
         </div>
 
-        <div className="space-y-3 text-xs">
+        <div className="space-y-2 text-[11px]">
           <div>
-            <label className="block text-slate-400 font-bold mb-1">Amount Collected (₱)</label>
+            <label className="block text-slate-400 font-bold mb-0.5">Amount Collected (₱)</label>
             <input
               type="number"
               min="0"
               step="1"
               value={amount}
               onChange={e => setAmount(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-base font-black text-white"
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-sm font-black text-white"
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-1.5">
             {["Cash", "GCash"].map(m => (
               <button
                 key={m}
                 type="button"
                 onClick={() => setMethod(m)}
-                className={`py-2 rounded-xl font-bold border ${
+                className={`py-1.5 rounded-lg font-bold border ${
                   method === m ? "bg-amber-500 text-slate-950 border-amber-500" : "bg-slate-950 border-slate-800 text-slate-400"
                 }`}
               >
@@ -2206,24 +3378,24 @@ function SettlePlayerModal({ player, onClose, onSettle }) {
             ))}
           </div>
 
-          <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-0.5">
             <input
               type="checkbox"
               checked={markStopped}
               onChange={e => setMarkStopped(e.target.checked)}
-              className="accent-emerald-500 w-4 h-4"
+              className="accent-emerald-500 w-3.5 h-3.5"
             />
             <span>Mark player as <strong>Stop / Done</strong> after full payment</span>
           </label>
         </div>
 
-        <div className="flex gap-2">
-          <button onClick={onClose} className="w-1/3 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs">
+        <div className="flex gap-1.5">
+          <button onClick={onClose} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]">
             Cancel
           </button>
           <button
             onClick={() => onSettle(player.id, Number(amount) || 0, method, markStopped)}
-            className="w-2/3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs"
+            className="w-2/3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px]"
           >
             ✓ Confirm Payment
           </button>
@@ -2234,36 +3406,120 @@ function SettlePlayerModal({ player, onClose, onSettle }) {
 }
 
 // ============================================================================
-// SUB-COMPONENT: EDIT / DELETE PLAYER MODAL
+// SUB-COMPONENT: GROUP SETTLE MODAL (Multi-Select Finance Payment)
+// ============================================================================
+function GroupSettleModal({ players, onClose, onConfirm }) {
+  const [method, setMethod] = useState("Cash");
+  const [markStopped, setMarkStopped] = useState(true);
+
+  const totalBalance = Math.round(
+    players.reduce((sum, p) => sum + (p.fin?.balance || 0), 0) * 100
+  ) / 100;
+
+  if (players.length === 0) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-3.5 space-y-3 max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <h3 className="font-black text-xs uppercase text-white">
+            Group Payment · {players.length} Players
+          </h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
+        </div>
+
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5 text-[11px] max-h-48 overflow-y-auto">
+          {players.map(p => (
+            <div key={p.id} className="flex items-center justify-between gap-2 text-slate-300">
+              <div className="min-w-0 truncate">
+                <span className="font-bold text-white">{p.nickname}</span>
+                <span className="ml-1 text-[9px] text-slate-500">
+                  ({p.fin.gamesPlayed}G · {p.fin.wins}W-{p.fin.losses}L)
+                </span>
+              </div>
+              <span className="font-bold text-emerald-400 shrink-0">₱{p.fin.balance}</span>
+            </div>
+          ))}
+          <div className="flex justify-between font-black text-xs text-white pt-1.5 border-t border-slate-800">
+            <span>Combined Balance:</span>
+            <span className="text-emerald-400">₱{totalBalance}</span>
+          </div>
+        </div>
+
+        <div className="space-y-2 text-[11px]">
+          <div className="grid grid-cols-2 gap-1.5">
+            {["Cash", "GCash"].map(m => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setMethod(m)}
+                className={`py-1.5 rounded-lg font-bold border ${
+                  method === m ? "bg-amber-500 text-slate-950 border-amber-500" : "bg-slate-950 border-slate-800 text-slate-400"
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              checked={markStopped}
+              onChange={e => setMarkStopped(e.target.checked)}
+              className="accent-emerald-500 w-3.5 h-3.5"
+            />
+            <span>Mark all as <strong>Stop / Done</strong> after full payment</span>
+          </label>
+        </div>
+
+        <div className="flex gap-1.5">
+          <button onClick={onClose} className="w-1/3 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]">
+            Cancel
+          </button>
+          <button
+            onClick={() => onConfirm(players.map(p => p.id), method, markStopped)}
+            className="w-2/3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px]"
+          >
+            ✓ Confirm Group Payment (₱{totalBalance})
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// SUB-COMPONENT: EDIT / DELETE PLAYER MODAL (Compact)
 // ============================================================================
 function EditPlayerModal({ player, onClose, onSave, onDelete }) {
   const [nick, setNick] = useState(player.nickname);
   const [rating, setRating] = useState(player.rating);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-5 space-y-4 text-xs">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-3.5 space-y-3 text-[11px]">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-base text-white">Edit Player</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">Edit Player</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
         </div>
 
-        <div className="space-y-3">
+        <div className="space-y-2">
           <div>
-            <label className="block text-slate-400 font-bold mb-1">Nickname</label>
+            <label className="block text-slate-400 font-bold mb-0.5">Nickname</label>
             <input
               type="text"
               value={nick}
               onChange={e => setNick(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
             />
           </div>
           <div>
-            <label className="block text-slate-400 font-bold mb-1">Skill Tier</label>
+            <label className="block text-slate-400 font-bold mb-0.5">Skill Tier</label>
             <select
               value={rating}
               onChange={e => setRating(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
             >
               {window.SKILL_TIERS.map(t => (
                 <option key={t.id} value={t.id}>{t.id}</option>
@@ -2272,18 +3528,18 @@ function EditPlayerModal({ player, onClose, onSave, onDelete }) {
           </div>
         </div>
 
-        <div className="flex gap-2 pt-2">
+        <div className="flex gap-1.5 pt-1">
           <button
             type="button"
             onClick={() => onDelete(player.id)}
-            className="px-3 py-2.5 rounded-xl bg-rose-950/80 border border-rose-800 text-rose-300 font-bold"
+            className="px-3 py-2 rounded-xl bg-rose-950/80 border border-rose-800 text-rose-300 font-bold"
           >
             Delete
           </button>
           <button
             type="button"
             onClick={() => nick.trim() && onSave(player.id, nick.trim(), rating)}
-            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black"
+            className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black"
           >
             Save Changes
           </button>
@@ -2294,25 +3550,25 @@ function EditPlayerModal({ player, onClose, onSave, onDelete }) {
 }
 
 // ============================================================================
-// SUB-COMPONENT: SWAP QUEUED PLAYER MODAL
+// SUB-COMPONENT: SWAP QUEUED PLAYER MODAL (Compact)
 // ============================================================================
 function SwapQueuePlayerModal({ availablePlayers, onClose, onSelect }) {
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-5 space-y-3">
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-3.5 space-y-2.5">
         <div className="flex items-center justify-between">
-          <h3 className="font-black text-sm text-white">Swap With Available Player</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-2">✕</button>
+          <h3 className="font-black text-xs uppercase text-white">Swap With Available Player</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white font-bold px-1.5">✕</button>
         </div>
-        <div className="max-h-64 overflow-y-auto space-y-1.5">
+        <div className="max-h-56 overflow-y-auto space-y-1">
           {availablePlayers.length === 0 ? (
-            <p className="text-xs text-slate-500 text-center py-4">No other available players right now.</p>
+            <p className="text-[11px] text-slate-500 text-center py-4">No other available players right now.</p>
           ) : (
             availablePlayers.map(p => (
               <button
                 key={p.id}
                 onClick={() => onSelect(p)}
-                className="w-full p-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-center justify-between text-xs"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 flex items-center justify-between text-[11px]"
               >
                 <span className="font-bold text-white">{p.nickname}</span>
                 <span className="text-slate-400">{window.getSkillInfo(p.rating).short}</span>
@@ -2333,16 +3589,19 @@ function SessionFeeEditor({ fees, onSaveFees }) {
   useEffect(() => { setLocalFees(fees); }, [fees]);
 
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-      <h2 className="font-black uppercase tracking-wider text-slate-400">Session Fee Settings</h2>
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2 text-[11px]">
+      <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">Session Fee Settings</h2>
 
-      <div className="grid grid-cols-2 gap-2.5">
+      <div className="grid grid-cols-2 gap-2">
         <div>
-          <label className="block text-slate-400 mb-1">Court Fee Mode</label>
+          <label className="block text-[10px] text-slate-400 mb-0.5">Court Fee Mode</label>
           <select
             value={localFees.courtFeeMode}
-            onChange={e => setLocalFees({ ...localFees, courtFeeMode: e.target.value })}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-white"
+            onChange={e => {
+              const mode = e.target.value;
+              setLocalFees({ ...localFees, courtFeeMode: mode, courtFeeAmount: mode === "none" ? 0 : localFees.courtFeeAmount });
+            }}
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white"
           >
             <option value="none">None</option>
             <option value="one_time">One-Time</option>
@@ -2350,22 +3609,26 @@ function SessionFeeEditor({ fees, onSaveFees }) {
           </select>
         </div>
         <div>
-          <label className="block text-slate-400 mb-1">Court Fee (₱)</label>
+          <label className="block text-[10px] text-slate-400 mb-0.5">Court Fee (₱)</label>
           <input
             type="number"
             min="0"
+            disabled={localFees.courtFeeMode === "none"}
             value={localFees.courtFeeAmount}
             onChange={e => setLocalFees({ ...localFees, courtFeeAmount: Number(e.target.value) || 0 })}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-white font-bold"
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white font-bold disabled:opacity-40"
           />
         </div>
 
         <div>
-          <label className="block text-slate-400 mb-1">QM Fee Mode</label>
+          <label className="block text-[10px] text-emerald-400 mb-0.5">Club Fee Mode</label>
           <select
-            value={localFees.qmFeeMode}
-            onChange={e => setLocalFees({ ...localFees, qmFeeMode: e.target.value })}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-white"
+            value={localFees.clubFeeMode || "none"}
+            onChange={e => {
+              const mode = e.target.value;
+              setLocalFees({ ...localFees, clubFeeMode: mode, clubFeeAmount: mode === "none" ? 0 : localFees.clubFeeAmount });
+            }}
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white"
           >
             <option value="none">None</option>
             <option value="one_time">One-Time</option>
@@ -2373,41 +3636,69 @@ function SessionFeeEditor({ fees, onSaveFees }) {
           </select>
         </div>
         <div>
-          <label className="block text-slate-400 mb-1">QM Fee (₱)</label>
+          <label className="block text-[10px] text-emerald-400 mb-0.5">Club Fee (₱)</label>
           <input
             type="number"
             min="0"
+            disabled={(localFees.clubFeeMode || "none") === "none"}
+            value={localFees.clubFeeAmount ?? 0}
+            onChange={e => setLocalFees({ ...localFees, clubFeeAmount: Number(e.target.value) || 0 })}
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white font-bold disabled:opacity-40"
+          />
+        </div>
+
+        <div>
+          <label className="block text-[10px] text-sky-400 mb-0.5">QM Fee Mode</label>
+          <select
+            value={localFees.qmFeeMode}
+            onChange={e => {
+              const mode = e.target.value;
+              setLocalFees({ ...localFees, qmFeeMode: mode, qmFeeAmount: mode === "none" ? 0 : localFees.qmFeeAmount });
+            }}
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white"
+          >
+            <option value="none">None</option>
+            <option value="one_time">One-Time</option>
+            <option value="per_game">Per Game</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-[10px] text-sky-400 mb-0.5">QM Fee (₱)</label>
+          <input
+            type="number"
+            min="0"
+            disabled={localFees.qmFeeMode === "none"}
             value={localFees.qmFeeAmount}
             onChange={e => setLocalFees({ ...localFees, qmFeeAmount: Number(e.target.value) || 0 })}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-white font-bold"
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-white font-bold disabled:opacity-40"
           />
         </div>
       </div>
 
       <div>
-        <label className="block text-slate-400 mb-1">Default Per-Game Fee (₱ / Player)</label>
+        <label className="block text-[10px] text-slate-400 mb-0.5">Default Per-Game Fee (₱ / Player)</label>
         <input
           type="number"
           min="0"
           value={localFees.perGameFeeAmount}
           onChange={e => setLocalFees({ ...localFees, perGameFeeAmount: Number(e.target.value) || 0 })}
-          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-bold"
+          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white font-bold"
         />
       </div>
 
       <button
         type="button"
         onClick={() => onSaveFees(localFees)}
-        className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black"
+        className="w-full py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px]"
       >
-        Update Session Fee Rules
+        Update Fee Rules
       </button>
     </div>
   );
 }
 
 // ============================================================================
-// SUB-COMPONENT: SAVED CLUB ROSTER MANAGER
+// SUB-COMPONENT: SAVED CLUB ROSTER MANAGER (Compact)
 // ============================================================================
 function ClubRosterManager({ roster, setRoster, onQuickAddToSession, sessionPlayerNicks }) {
   const [newNick, setNewNick] = useState("");
@@ -2424,56 +3715,56 @@ function ClubRosterManager({ roster, setRoster, onQuickAddToSession, sessionPlay
   };
 
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-      <h2 className="font-black uppercase tracking-wider text-slate-400">
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2 text-[11px]">
+      <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">
         Saved Club Roster ({roster.length})
       </h2>
 
-      <form onSubmit={handleAddRegular} className="flex gap-1.5">
+      <form onSubmit={handleAddRegular} className="flex gap-1">
         <input
           type="text"
           value={newNick}
           onChange={e => setNewNick(e.target.value)}
           placeholder="Regular's nickname..."
-          className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-white"
+          className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-white"
         />
         <select
           value={newRating}
           onChange={e => setNewRating(e.target.value)}
-          className="bg-slate-950 border border-slate-800 rounded-xl px-2 py-2 text-white"
+          className="bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-white"
         >
           {window.SKILL_TIERS.map(t => (
             <option key={t.id} value={t.id}>{t.short}</option>
           ))}
         </select>
-        <button type="submit" className="bg-emerald-600 text-white font-black px-3 rounded-xl">
+        <button type="submit" className="bg-emerald-600 text-white font-black px-2.5 rounded-lg text-[10px]">
           Save
         </button>
       </form>
 
-      <div className="space-y-1.5 max-h-60 overflow-y-auto">
+      <div className="space-y-1 max-h-56 overflow-y-auto">
         {roster.map(r => {
           const alreadyIn = sessionPlayerNicks.has(r.nickname.trim().toLowerCase());
           return (
-            <div key={r.id} className="bg-slate-950 border border-slate-800 px-3 py-2 rounded-xl flex items-center justify-between">
+            <div key={r.id} className="bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded-lg flex items-center justify-between">
               <div>
                 <span className="font-bold text-white">{r.nickname}</span>
-                <span className="ml-2 text-[10px] text-slate-400">{window.getSkillInfo(r.rating).short}</span>
+                <span className="ml-1.5 text-[9px] text-slate-400">{window.getSkillInfo(r.rating).short}</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 {alreadyIn ? (
-                  <span className="text-[10px] text-emerald-400 font-bold">In Session</span>
+                  <span className="text-[9px] text-emerald-400 font-bold">In Session</span>
                 ) : (
                   <button
                     onClick={() => onQuickAddToSession(r)}
-                    className="bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white px-2 py-1 rounded-lg text-[10px] font-bold"
+                    className="bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white px-2 py-0.5 rounded text-[9px] font-bold"
                   >
                     + Queue
                   </button>
                 )}
                 <button
                   onClick={() => setRoster(prev => prev.filter(x => x.id !== r.id))}
-                  className="text-slate-600 hover:text-rose-400"
+                  className="text-slate-600 hover:text-rose-400 text-[10px]"
                 >
                   ✕
                 </button>
@@ -2487,7 +3778,7 @@ function ClubRosterManager({ roster, setRoster, onQuickAddToSession, sessionPlay
 }
 
 // ============================================================================
-// SUB-COMPONENT: QR CODE MODAL
+// SUB-COMPONENT: QR CODE MODAL (Compact)
 // ============================================================================
 function QRCodeModal({ session, isOnline, onClose }) {
   const qrRef = useRef(null);
@@ -2498,8 +3789,8 @@ function QRCodeModal({ session, isOnline, onClose }) {
       qrRef.current.innerHTML = "";
       new window.QRCode(qrRef.current, {
         text: publicUrl,
-        width: 210,
-        height: 210,
+        width: 190,
+        height: 190,
         colorDark: "#020617",
         colorLight: "#ffffff"
       });
@@ -2507,35 +3798,35 @@ function QRCodeModal({ session, isOnline, onClose }) {
   }, [publicUrl]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-5 text-center space-y-4">
-        <h3 className="font-black text-base text-white">Live Court & Queue QR</h3>
-        <p className="text-xs text-slate-400">
-          Players scan this QR to see active courts, upcoming matches, and available queue status—no account needed.
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 text-center space-y-3">
+        <h3 className="font-black text-sm text-white">Live Court, Queue & Ranks QR</h3>
+        <p className="text-[11px] text-slate-400">
+          Players scan to view active courts, upcoming matches, and live session leaderboard—no account needed.
         </p>
 
-        <div className="bg-white p-3.5 rounded-2xl w-fit mx-auto">
+        <div className="bg-white p-3 rounded-xl w-fit mx-auto">
           <div ref={qrRef}></div>
         </div>
 
         {!isOnline && (
-          <div className="bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[11px] p-2.5 rounded-xl">
-            Note: Add your Firebase keys in <code>config.js</code> for cross-device live QR syncing.
+          <div className="bg-amber-950/70 border border-amber-700/60 text-amber-300 text-[10px] p-2 rounded-lg">
+            Add Firebase keys in <code>config.js</code> for cross-device live QR syncing.
           </div>
         )}
 
-        <div className="flex gap-2">
+        <div className="flex gap-1.5">
           <a
             href={publicUrl}
             target="_blank"
             rel="noreferrer"
-            className="w-1/2 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-black text-xs"
+            className="w-1/2 py-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px]"
           >
             Preview Board ↗
           </a>
           <button
             onClick={onClose}
-            className="w-1/2 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
+            className="w-1/2 py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-[11px]"
           >
             Close
           </button>
@@ -2550,10 +3841,13 @@ function QRCodeModal({ session, isOnline, onClose }) {
 // ============================================================================
 function PublicLiveBoard({ session, now }) {
   const [search, setSearch] = useState("");
+  const [publicTab, setPublicTab] = useState("board"); // "board" | "leaderboard"
+
+  const publicLeaderboard = useMemo(() => computeSessionLeaderboard(session), [session]);
 
   if (!session) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-6 text-center text-slate-400 text-sm">
+      <div className="min-h-screen flex items-center justify-center p-6 text-center text-slate-400 text-xs">
         Waiting for Queue Master to publish live session data...
       </div>
     );
@@ -2579,18 +3873,30 @@ function PublicLiveBoard({ session, now }) {
   const highlight = (nick) => search.trim() && nick.toLowerCase().includes(search.trim().toLowerCase());
 
   return (
-    <div className="max-w-lg mx-auto min-h-screen p-4 pb-12 space-y-5 bg-slate-950">
-      <header className="border-b border-slate-800 pb-3 flex items-center justify-between">
+    <div className="max-w-lg mx-auto min-h-screen p-3 pb-10 space-y-3 bg-slate-950 text-xs">
+      <header className="border-b border-slate-800 pb-2.5 flex items-center justify-between gap-2">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xl">🏸</span>
-            <h1 className="font-black text-lg text-white">{session.name}</h1>
+          <div className="flex items-center gap-1.5">
+            <span className="text-base">🏸</span>
+            <h1 className="font-black text-sm text-white">{session.name}</h1>
           </div>
-          <p className="text-[11px] text-emerald-400 font-semibold">Live Court & Queue Board (Read-Only)</p>
+          <p className="text-[10px] text-emerald-400 font-semibold">Live Public Board</p>
         </div>
-        <span className="bg-emerald-950 text-emerald-400 border border-emerald-800 text-[10px] font-black px-2.5 py-1 rounded-full">
-          LIVE
-        </span>
+
+        <div className="inline-flex bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
+          <button
+            onClick={() => setPublicTab("board")}
+            className={`px-2.5 py-1 rounded-md transition ${publicTab === "board" ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400"}`}
+          >
+            🏟️ Queue
+          </button>
+          <button
+            onClick={() => setPublicTab("leaderboard")}
+            className={`px-2.5 py-1 rounded-md transition ${publicTab === "leaderboard" ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400"}`}
+          >
+            🏆 Ranks
+          </button>
+        </div>
       </header>
 
       <input
@@ -2598,95 +3904,147 @@ function PublicLiveBoard({ session, now }) {
         value={search}
         onChange={e => setSearch(e.target.value)}
         placeholder="🔍 Highlight your name..."
-        className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-amber-500"
+        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-[11px] text-white focus:outline-none focus:border-amber-500"
       />
 
-      {/* Active Courts */}
-      <section className="space-y-2.5">
-        <h2 className="text-xs font-black uppercase tracking-wider text-slate-400">Courts Status</h2>
-        {(session.courts || []).map(court => {
-          const m = court.currentMatch;
-          return (
-            <div key={court.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5">
-              <div className="flex items-center justify-between mb-2">
-                <span className="font-black text-sm text-white">{court.name}</span>
-                {m ? (
-                  <span className="text-[10px] font-black text-emerald-400 bg-emerald-950 px-2 py-0.5 rounded-full border border-emerald-800">
-                    PLAYING · {formatDuration(now - (m.startedAt || now))}
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-bold text-slate-500 bg-slate-800 px-2 py-0.5 rounded-full">OPEN</span>
-                )}
-              </div>
-              {m ? (
-                <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 flex items-center justify-between text-xs">
-                  <div className="font-bold text-sky-300">
-                    {m.teamA.map(p => (
-                      <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
-                        {p.nickname}{" "}
+      {publicTab === "board" ? (
+        <>
+          <section className="space-y-2">
+            <h2 className="text-[10px] font-black uppercase tracking-wider text-slate-400">Courts Status</h2>
+            {(session.courts || []).map(court => {
+              const m = court.currentMatch;
+              const isCalled = m && court.status === "called";
+              return (
+                <div key={court.id} className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="font-black text-xs text-white">{court.name}</span>
+                    {isCalled ? (
+                      <span className="text-[9px] font-black text-amber-300 bg-amber-950 px-2 py-0.2 rounded-full border border-amber-700 animate-pulse">
+                        CALLED
                       </span>
-                    ))}
+                    ) : m ? (
+                      <span className="text-[9px] font-black text-emerald-400 bg-emerald-950 px-2 py-0.2 rounded-full border border-emerald-800">
+                        {formatDuration(now - (m.startedAt || now))}
+                      </span>
+                    ) : (
+                      <span className="text-[9px] font-bold text-slate-500 bg-slate-800 px-2 py-0.2 rounded-full">OPEN</span>
+                    )}
                   </div>
-                  <span className="text-slate-600 font-black">VS</span>
-                  <div className="font-bold text-rose-300 text-right">
-                    {m.teamB.map(p => (
-                      <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
-                        {p.nickname}{" "}
-                      </span>
-                    ))}
+                  {m ? (
+                    <div className="bg-slate-950 px-2.5 py-1.5 rounded-lg border border-slate-800 flex items-center justify-between text-[11px]">
+                      <div className="font-bold text-sky-300">
+                        {m.teamA.map(p => (
+                          <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
+                            {p.nickname}{" "}
+                          </span>
+                        ))}
+                      </div>
+                      <span className="text-slate-600 font-black text-[10px]">VS</span>
+                      <div className="font-bold text-rose-300 text-right">
+                        {m.teamB.map(p => (
+                          <span key={p.id} className={highlight(p.nickname) ? "bg-amber-500 text-slate-950 px-1 rounded" : ""}>
+                            {p.nickname}{" "}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">Court ready.</p>
+                  )}
+                </div>
+              );
+            })}
+          </section>
+
+          <section className="space-y-1.5">
+            <h2 className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+              Upcoming Queue ({(session.matchQueue || []).length})
+            </h2>
+            {(session.matchQueue || []).length === 0 ? (
+              <p className="text-[11px] text-slate-500 bg-slate-900 border border-slate-800 rounded-xl p-3 text-center">
+                No matches queued yet.
+              </p>
+            ) : (
+              session.matchQueue.map((m, idx) => (
+                <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-2 flex items-center gap-2 text-[11px]">
+                  <span className="bg-amber-500/20 text-amber-400 font-black px-1.5 py-0.5 rounded text-[10px]">#{idx + 1}</span>
+                  <div className="flex-1 flex items-center justify-between truncate">
+                    <span className="font-bold text-slate-200 truncate">{m.teamA.map(p => p.nickname).join(" & ")}</span>
+                    <span className="text-slate-600 font-bold mx-1">vs</span>
+                    <span className="font-bold text-slate-200 truncate">{m.teamB.map(p => p.nickname).join(" & ")}</span>
                   </div>
                 </div>
-              ) : (
-                <p className="text-xs text-slate-500">Court ready for next match.</p>
-              )}
-            </div>
-          );
-        })}
-      </section>
+              ))
+            )}
+          </section>
 
-      {/* Upcoming Queue */}
-      <section className="space-y-2">
-        <h2 className="text-xs font-black uppercase tracking-wider text-amber-400">
-          Upcoming Queue ({(session.matchQueue || []).length})
-        </h2>
-        {(session.matchQueue || []).length === 0 ? (
-          <p className="text-xs text-slate-500 bg-slate-900 border border-slate-800 rounded-xl p-4 text-center">
-            No matches queued yet.
-          </p>
-        ) : (
-          session.matchQueue.map((m, idx) => (
-            <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex items-center gap-3 text-xs">
-              <span className="bg-amber-500/20 text-amber-400 font-black px-2 py-1 rounded-lg">#{idx + 1}</span>
-              <div className="flex-1 flex items-center justify-between">
-                <span className="font-bold text-slate-200">{m.teamA.map(p => p.nickname).join(" & ")}</span>
-                <span className="text-slate-600 font-bold">vs</span>
-                <span className="font-bold text-slate-200">{m.teamB.map(p => p.nickname).join(" & ")}</span>
-              </div>
+          <section className="space-y-1.5">
+            <h2 className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
+              Available Pool ({availPlayers.length})
+            </h2>
+            <div className="flex flex-wrap gap-1">
+              {availPlayers.map(p => (
+                <span
+                  key={p.id}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                    highlight(p.nickname)
+                      ? "bg-amber-500 text-slate-950 border-amber-400"
+                      : "bg-slate-900 border-slate-800 text-slate-300"
+                  }`}
+                >
+                  {p.nickname}
+                </span>
+              ))}
             </div>
-          ))
-        )}
-      </section>
+          </section>
+        </>
+      ) : (
+        <section className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+          <table className="w-full text-left text-[11px]">
+            <thead>
+              <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase">
+                <th className="py-2 px-2.5 font-black">Rank</th>
+                <th className="py-2 px-2 font-black">Player</th>
+                <th className="py-2 px-2 font-black text-center">W-L</th>
+                <th className="py-2 px-2 font-black text-center">Win%</th>
+                <th className="py-2 px-2.5 font-black text-right">Streak</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {publicLeaderboard.map((p, idx) => {
+                const winRateColor =
+                  p.games === 0
+                    ? "text-slate-500 bg-slate-950 border-slate-800"
+                    : p.winPct >= 70
+                    ? "text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
+                    : p.winPct >= 50
+                    ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30"
+                    : p.winPct >= 35
+                    ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
+                    : "text-rose-400 bg-rose-500/10 border-rose-500/30";
 
-      {/* Available Players */}
-      <section className="space-y-2">
-        <h2 className="text-xs font-black uppercase tracking-wider text-emerald-400">
-          Available Players ({availPlayers.length})
-        </h2>
-        <div className="flex flex-wrap gap-1.5">
-          {availPlayers.map(p => (
-            <span
-              key={p.id}
-              className={`px-2.5 py-1 rounded-xl text-xs font-bold border ${
-                highlight(p.nickname)
-                  ? "bg-amber-500 text-slate-950 border-amber-400"
-                  : "bg-slate-900 border-slate-800 text-slate-300"
-              }`}
-            >
-              {p.nickname}
-            </span>
-          ))}
-        </div>
-      </section>
+                return (
+                  <tr key={p.id} className={highlight(p.nickname) ? "bg-amber-500/15" : ""}>
+                    <td className="py-2 px-2.5 font-black text-amber-400">#{idx + 1}</td>
+                    <td className="py-2 px-2 font-bold text-white">
+                      {p.nickname} <span className="text-[9px] text-slate-500 font-normal">({p.games}G)</span>
+                    </td>
+                    <td className="py-2 px-2 text-center font-mono font-bold text-slate-200">{p.wins}-{p.losses}</td>
+                    <td className="py-2 px-2 text-center">
+                      <span className={`inline-block font-mono font-bold text-[10px] px-1.5 py-0.5 rounded border ${winRateColor}`}>
+                        {p.winPctStr}
+                      </span>
+                    </td>
+                    <td className="py-2 px-2.5 text-right font-black text-amber-400 text-[10px]">
+                      {p.streak >= 2 ? `🔥${p.streak}` : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
     </div>
   );
 }
